@@ -62,22 +62,33 @@ func TestCapacityCache_RecordPollFailureMarksUnavailableWhenStale(t *testing.T) 
 	pollInterval := 5 * time.Minute
 	base := time.Now()
 
-	// First failure with no prior successful poll: immediately unavailable.
+	// Never-connected array (lastPollTime is zero): immediately unavailable (threshold = 1).
 	c.recordPollFailure("array1", pollInterval, base)
 	_, available, _, _ := c.snapshot("array1")
-	assert.False(t, available)
+	assert.False(t, available, "never-connected array should be marked unavailable on first failed poll")
 
-	// Establish a successful poll, then a failure within the interval should
-	// NOT mark unavailable yet.
+	// Establish a successful poll, which resets consecutiveFailures to 0 and sets lastPollTime.
 	c.recordPollSuccess("array1", 10.0, base)
+	_, available, _, _ = c.snapshot("array1")
+	assert.True(t, available)
+
+	// A single failure within interval: remains available.
 	c.recordPollFailure("array1", pollInterval, base.Add(1*time.Minute))
 	_, available, _, _ = c.snapshot("array1")
 	assert.True(t, available, "array should remain available within the poll interval after a single missed poll")
 
-	// A failure after the poll interval has elapsed marks it unavailable.
-	c.recordPollFailure("array1", pollInterval, base.Add(6*time.Minute))
+	// Reset counter with a successful poll.
+	c.recordPollSuccess("array1", 10.0, base.Add(5*time.Minute))
+
+	// First failure after poll interval has elapsed: remains available because threshold = 2 for connected array.
+	c.recordPollFailure("array1", pollInterval, base.Add(11*time.Minute))
 	_, available, _, _ = c.snapshot("array1")
-	assert.False(t, available)
+	assert.True(t, available, "single failure after poll interval should not mark connected array unavailable")
+
+	// Second consecutive failure after poll interval: marks unavailable.
+	c.recordPollFailure("array1", pollInterval, base.Add(12*time.Minute))
+	_, available, _, _ = c.snapshot("array1")
+	assert.False(t, available, "second consecutive failure after poll interval must mark array unavailable")
 }
 
 func TestCapacityCache_RecoverImmediatelyOnNextSuccessfulPoll(t *testing.T) {
@@ -92,6 +103,32 @@ func TestCapacityCache_RecoverImmediatelyOnNextSuccessfulPoll(t *testing.T) {
 	c.recordPollSuccess("array1", 5.0, base.Add(1*time.Second))
 	_, available, _, _ = c.snapshot("array1")
 	assert.True(t, available, "array must transition back to available immediately on the next successful poll")
+}
+
+func TestCapacityCache_ConsecutiveFailuresThresholdAndReset(t *testing.T) {
+	c := newCapacityCache()
+	pollInterval := 5 * time.Minute
+	base := time.Now()
+
+	// Never-connected array: single failure marks unavailable immediately (threshold = 1)
+	c.recordPollFailure("array1", pollInterval, base)
+	_, available, _, _ := c.snapshot("array1")
+	assert.False(t, available, "never-connected array should be marked unavailable on first failed poll")
+
+	// Successful poll resets counter and marks available
+	c.recordPollSuccess("array1", 20.0, base)
+	_, available, _, _ = c.snapshot("array1")
+	assert.True(t, available)
+
+	// For connected array, single failure after interval stays available (threshold = 2)
+	c.recordPollFailure("array1", pollInterval, base.Add(6*time.Minute))
+	_, available, _, _ = c.snapshot("array1")
+	assert.True(t, available, "counter was reset, so 1 failure must keep array available")
+
+	// Second consecutive failure: now marks unavailable
+	c.recordPollFailure("array1", pollInterval, base.Add(7*time.Minute))
+	_, available, _, _ = c.snapshot("array1")
+	assert.False(t, available, "second consecutive failure must mark array unavailable")
 }
 
 func TestCapacityCache_InvalidateMarksUnavailableImmediately(t *testing.T) {

@@ -478,22 +478,14 @@ func (pc *ProxyConfig) UpdateManagedArrays(config *ProxyConfig) {
 // GetAuthorizedArrays - Given a credential, returns the list of authorized storage arrays
 func (pc *ProxyConfig) GetAuthorizedArrays(username, password string) []string {
 	authorizedArrays := make([]string, 0)
-	var isAuth bool
-	var err error
 	for _, array := range pc.managedArrays {
-		for _, mgmtserver := range pc.managementServers {
-			if getEnv(common.EnvReverseProxyUseSecret, "false") == "true" {
-				isAuth, err = pc.IsUserAuthorized(mgmtserver.Username, mgmtserver.Password, array.StorageArrayIdentifier)
-			} else {
-				isAuth, err = pc.IsUserAuthorized(username, password, array.StorageArrayIdentifier)
-			}
-
-			if err != nil {
-				csmlog.Errorf("error : (%s)", err.Error())
-			}
-			if isAuth {
-				authorizedArrays = append(authorizedArrays, array.StorageArrayIdentifier)
-			}
+		isAuth, err := pc.IsUserAuthorized(username, password, array.StorageArrayIdentifier)
+		if err != nil {
+			csmlog.Errorf("error : (%s)", err.Error())
+			continue
+		}
+		if isAuth {
+			authorizedArrays = append(authorizedArrays, array.StorageArrayIdentifier)
 		}
 	}
 	return authorizedArrays

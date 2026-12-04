@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dell/csi-powermax/v2/k8sutils"
 	"github.com/dell/csmlog"
 	"github.com/dell/gofsutil"
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
@@ -229,8 +230,16 @@ func publishVolume(
 		if !alreadyMounted {
 			fs := mntVol.GetFsType()
 			mntFlags := mntVol.GetMountFlags()
+			// Add nouuid for XFS to prevent UUID conflicts when mounting
+			// cloned volumes or snapshots with identical filesystem UUIDs
 			if fs == "xfs" {
 				mntFlags = append(mntFlags, "nouuid")
+			}
+			xfsFormatVersion := req.GetVolumeContext()[KeyXFSFormatVersion]
+			pvName := parsePVNameFromTargetPath(target)
+			var k8sUtils k8sutils.UtilsInterface
+			if fsCfg != nil {
+				k8sUtils = fsCfg.k8sUtils
 			}
 			// Perform FS check on the unmounted device before mounting
 			if err := performFSCheck(ctx, sysDevice, fsCfg, accMode, id, target); err != nil {
@@ -238,7 +247,7 @@ func publishVolume(
 				return err
 			}
 			if err := handlePrivFSMount(
-				ctx, accMode, sysDevice, mntFlags, fs, privTgt,
+				ctx, accMode, sysDevice, mntFlags, fs, privTgt, xfsFormatVersion, id, pvName, k8sUtils,
 			); err != nil {
 				// K8S may have removed the desired mount point. Clean up the private target.
 				cleanupPrivateTarget(reqID, privTgt)
@@ -325,6 +334,8 @@ func publishVolume(
 	var mntFlags []string
 	mntFlags = make([]string, 0)
 	mntFlags = mntVol.GetMountFlags()
+	// Add nouuid for XFS to prevent UUID conflicts when mounting
+	// cloned volumes or snapshots with identical filesystem UUIDs
 	if mntVol.FsType == "xfs" {
 		mntFlags = append(mntFlags, "nouuid")
 	}
@@ -390,7 +401,8 @@ func handlePrivFSMount(
 	accMode *csi.VolumeCapability_AccessMode,
 	sysDevice *Device,
 	mntFlags []string,
-	fs, privTgt string,
+	fs, privTgt, xfsFormatVersion, volumeID, pvName string,
+	k8sUtils k8sutils.UtilsInterface,
 ) error {
 	// Invoke the formats with a No Discard option to reduce formatting time
 	formatCtx := context.WithValue(ctx, gofsutil.ContextKey(gofsutil.NoDiscard), gofsutil.NoDiscard)
@@ -405,8 +417,29 @@ func handlePrivFSMount(
 	} else if (accMode.GetMode() == csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER) ||
 		(accMode.GetMode() == csi.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER) ||
 		(accMode.GetMode() == csi.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER) {
-		if err := gofsutil.FormatAndMount(formatCtx, sysDevice.FullPath, privTgt, fs, mntFlags...); err != nil {
+		if strings.EqualFold(fs, "xfs") {
+			mntFlags = addPowerMaxXFSFormatOption(mntFlags, xfsFormatVersion)
+		}
+		result, err := gofsutil.FormatAndMountWithResult(formatCtx, sysDevice.FullPath, privTgt, fs, mntFlags...)
+		if err != nil {
+			if strings.EqualFold(fs, "xfs") {
+				return mapAndEmitPowerMaxXFSFormatError(ctx, k8sUtils, pvName, volumeID, err)
+			}
 			return status.Errorf(codes.Internal, "error performing private mount: %s", err.Error())
+		}
+		if strings.EqualFold(fs, "xfs") && result != nil && result.Warning != nil {
+			emitPowerMaxXFSWarning(
+				ctx,
+				k8sUtils,
+				pvName,
+				volumeID,
+				"XFSv4Deprecated",
+				fmt.Sprintf(
+					"XFS V4 deprecation: volume %s was created in V4 format (%s:v4); V4 is deprecated; remove the setting to use V5",
+					volumeID,
+					KeyXFSFormatVersion,
+				),
+			)
 		}
 		return nil
 	}

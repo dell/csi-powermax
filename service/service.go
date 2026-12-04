@@ -383,6 +383,24 @@ type service struct {
 	metroEventRecorder     record.EventRecorder
 	metroEventBroadcaster  record.EventBroadcaster
 	metroEventRecorderOnce sync.Once
+	// endpointEventRecorder posts EndpointBehaviorChanged events (ER FR-6.1) from
+	// its own source component; initialised lazily in initEndpointEventRecorder.
+	endpointEventRecorder     record.EventRecorder
+	endpointEventBroadcaster  record.EventBroadcaster
+	endpointEventRecorderOnce sync.Once
+	// transitionEpochs holds the per-array endpoint transition counter used to
+	// correlate diagnostic log entries (ER A14).
+	transitionEpochMu sync.Mutex
+	transitionEpochs  map[string]uint64
+	// importRecorder posts VolumeImport* events on the PVC being imported.
+	importRecorder     record.EventRecorder
+	importRecorderOnce sync.Once
+	// nvmeCLIEventMu protects the NVMeCLIBinaryNotFound recorder and emitted state.
+	// nvmeCLIEventBroadcaster is stored so Stop() can drain its goroutines.
+	nvmeCLIEventMu          sync.Mutex
+	nvmeCLIEventEmitted     bool
+	nvmeCLIEventRecorder    record.EventRecorder
+	nvmeCLIEventBroadcaster record.EventBroadcaster
 
 	versionCache     *versionCache
 	versionCacheOnce sync.Once
@@ -938,11 +956,8 @@ func (s *service) BeforeServe(
 	s.iscsiClient = goiscsi.NewLinuxISCSI(iscsiOpts)
 
 	// setup the nvme client
-	nvmetcpOpts := make(map[string]string, 0)
-	if chroot, ok := csictx.LookupEnv(ctx, EnvNodeChroot); ok {
-		nvmetcpOpts[gonvme.ChrootDirectory] = chroot
-	}
-	s.nvmetcpClient = gonvme.NewNVMe(nvmetcpOpts)
+	s.initNVMeTCPClient(ctx)
+	s.reportNVMeCLIResolution(ctx)
 
 	if s.isNode() && len(s.opts.StorageArrays) > 0 {
 		s.opts.ManagedArrays = s.filterArraysByZoneInfo(s.opts.StorageArrays)
@@ -1423,6 +1438,9 @@ func (s *service) createPowerMaxClients(ctx context.Context) error {
 			c.SetCustomHTTPHeaders(headers)
 			csmlog.Info("Proxy auth token header set on PowerMax client")
 		}
+		// Install the Tier 2 endpoint-transition detector before the client is
+		// shared with any other goroutine; the 10.4 client is intentionally not wrapped.
+		s.installEndpointTransitionTransport(c)
 		s.adminClient = c
 
 		for i := 0; i < maxAuthenticateRetryCount; i++ {
@@ -1676,28 +1694,31 @@ func (s *service) emitMetroEvent(eventType, reason, messageFmt string, args ...i
 		return
 	}
 
+	s.metroEventRecorder.Eventf(s.controllerEventObjectRef(), eventType, reason, messageFmt, args...)
+}
+
+// controllerEventObjectRef returns the object controller events are posted on:
+// the controller Pod when POD_NAME and the driver namespace are known,
+// otherwise the Node (unit tests, out-of-cluster).
+func (s *service) controllerEventObjectRef() *corev1.ObjectReference {
 	podName := os.Getenv(EnvPodName)
 	namespace := os.Getenv(EnvDriverNamespace)
-
-	var ref *corev1.ObjectReference
 	if podName != "" && namespace != "" {
 		// emit on the controller Pod so events are namespace-scoped
 		// and visible via `kubectl get events -n <namespace>`.
-		ref = &corev1.ObjectReference{
+		return &corev1.ObjectReference{
 			Kind:       "Pod",
 			Name:       podName,
 			Namespace:  namespace,
 			APIVersion: "v1",
 		}
-	} else {
-		// Fallback: emit on the Node (unit tests, out-of-cluster).
-		ref = &corev1.ObjectReference{
-			Kind:       "Node",
-			Name:       s.opts.NodeName,
-			APIVersion: "v1",
-		}
 	}
-	s.metroEventRecorder.Eventf(ref, eventType, reason, messageFmt, args...)
+	// Fallback: emit on the Node (unit tests, out-of-cluster).
+	return &corev1.ObjectReference{
+		Kind:       "Node",
+		Name:       s.opts.NodeName,
+		APIVersion: "v1",
+	}
 }
 
 // initMetroJournal configures the deferred-operation journal for Metro
@@ -2789,6 +2810,23 @@ func (s *service) Stop() {
 		s.metroEventBroadcaster.Shutdown()
 		s.metroEventBroadcaster = nil
 	}
+
+	// shut down the endpoint-transition event broadcaster for the same reason.
+	if s.endpointEventBroadcaster != nil {
+		csmlog.Info("Shutting down endpoint transition event broadcaster...")
+		s.endpointEventBroadcaster.Shutdown()
+		s.endpointEventBroadcaster = nil
+	}
+
+	// shut down the nvme-cli event broadcaster for the same reason.
+	s.nvmeCLIEventMu.Lock()
+	if s.nvmeCLIEventBroadcaster != nil {
+		csmlog.Info("Shutting down NVMe-CLI event broadcaster...")
+		s.nvmeCLIEventBroadcaster.Shutdown()
+		s.nvmeCLIEventBroadcaster = nil
+		s.nvmeCLIEventRecorder = nil
+	}
+	s.nvmeCLIEventMu.Unlock()
 
 	// Clean up references
 	if s.metricsCtxCancel != nil {

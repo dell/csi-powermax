@@ -64,6 +64,10 @@ const (
 	// by technical support.
 	EnvNodeChroot = "X_CSI_NODE_CHROOT"
 
+	// EnvNVMeCLIPath is the name of the environment variable which stores an optional absolute
+	// nvme-cli binary path checked before the default locations
+	EnvNVMeCLIPath = "X_CSI_NVME_CLI_PATH"
+
 	// EnvGrpcMaxThreads is the configuration value of the maximum number of concurrent
 	// grpc requests. This value should be an integer string.
 	EnvGrpcMaxThreads = "X_CSI_GRPC_MAX_THREADS"
@@ -304,6 +308,9 @@ const (
 	// Used by Metro site-failure handling to create namespace-scoped Lease
 	// objects and to emit events visible via `kubectl get events -n <namespace>`.
 	EnvDriverNamespace = "X_CSI_DRIVER_NAMESPACE"
+
+	// EnvDriverNamespaceLegacy is the namespace variable injected by the CSM Operator.
+	EnvDriverNamespaceLegacy = "DRIVER_NAMESPACE"
 
 	// EnvDriverInstanceUID is the unique identifier of the CSM instance,
 	// injected via the Kubernetes downward API (fieldRef: metadata.uid).

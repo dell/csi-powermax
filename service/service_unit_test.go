@@ -502,6 +502,46 @@ func TestMetroCSIDeviceID(t *testing.T) {
 	}
 }
 
+// TestParseCsiIDAsymmetricMetroHandle verifies that parseCsiID returns a
+// clean validation error -- instead of panicking with an index out of range
+// -- when a metro volume ID has a colon-separated array component but the
+// device component has no colon (e.g. the remote device ID is missing).
+func TestParseCsiIDAsymmetricMetroHandle(t *testing.T) {
+	csiDeviceID := "csi-ABC-pv1-000120000548:000120000549-011AB"
+	_, _, _, _, _, err := s.parseCsiID(csiDeviceID)
+	if err == nil {
+		t.Error("Expected an error while parsing an asymmetric metro CSI ID but received success")
+	}
+}
+
+// TestParseCsiIDDegradedMetroHandle verifies that the bounds-check added for
+// the asymmetric-handle fix does not reject the legitimate degraded-Metro
+// volume handle format produced by createMetroVolume (see controller.go,
+// e.g. fmt.Sprintf("%s-%s:%s-%s:%s", volumeIdentifier, symID, remoteSymID,
+// vol.VolumeID, "")). That format always keeps the ':' separator in the
+// device component even when the remote device ID is not yet provisioned,
+// so devID always splits into exactly 2 parts and must continue to parse
+// without error, with an empty remoteVolID.
+func TestParseCsiIDDegradedMetroHandle(t *testing.T) {
+	volumePrefix := s.getClusterPrefix()
+	devID := "011AB"
+	volumeName := "Vol-Name"
+	symID := "000120000548"
+	remoteSymID := "000120000549"
+	volumeName = fmt.Sprintf("csi-%s-%s", volumePrefix, volumeName)
+	// Mirrors controller.go's degraded-mode handle: remote device ID is "".
+	csiDeviceID := fmt.Sprintf("%s-%s:%s-%s:%s", volumeName, symID, remoteSymID, devID, "")
+	volumeNameT, symIDT, devIDT, remSymIDT, remoteVolIDT, err := s.parseCsiID(csiDeviceID)
+	if err != nil {
+		t.Fatalf("expected degraded-mode Metro handle to parse without error, got: %v", err)
+	}
+	if volumeNameT != volumeName || symIDT != symID || devIDT != devID ||
+		remSymIDT != remoteSymID || remoteVolIDT != "" {
+		t.Errorf("unexpected parse result for degraded-mode handle: volName=%q arrayID=%q devID=%q remoteSymID=%q remoteVolID=%q",
+			volumeNameT, symIDT, devIDT, remSymIDT, remoteVolIDT)
+	}
+}
+
 func TestStringSliceComparison(t *testing.T) {
 	valA := []string{"a", "b", "c"}
 	valB := []string{"c", "b", "a"}

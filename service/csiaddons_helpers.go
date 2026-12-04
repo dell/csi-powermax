@@ -456,7 +456,7 @@ func (s *service) syncRemoteVolumeIdentifierValue(
 	if err := validateRemoteVolumeIdentifier(localIdentifier); err != nil {
 		return err
 	}
-	if remoteVolume.VolumeIdentifier == localIdentifier {
+	if volumeIdentifiersMatch(localIdentifier, remoteVolume.VolumeIdentifier) {
 		return nil
 	}
 

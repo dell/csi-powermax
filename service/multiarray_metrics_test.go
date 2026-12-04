@@ -190,7 +190,8 @@ func TestSyncCapacityMetricsFromCache(t *testing.T) {
 	}
 	now := time.Now()
 	s.capCache.recordPollSuccess("array1", 30, now)
-	s.capCache.recordPollFailure("array2", time.Minute, now) // no prior success -> unavailable
+	s.capCache.recordPollFailure("array2", time.Minute, now)
+	s.capCache.recordPollFailure("array2", time.Minute, now) // 2 consecutive failures -> unavailable
 
 	s.syncCapacityMetricsFromCache([]string{"array1", "array2"})
 

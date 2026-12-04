@@ -1,5 +1,5 @@
 /*
- Copyright © 2021 Dell Inc. or its subsidiaries. All Rights Reserved.
+ Copyright © 2021-2026 Dell Inc. or its subsidiaries. All Rights Reserved.
 
  Licensed under the Apache License, Version 2.0 (the "License");
  you may not use this file except in compliance with the License.
@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -151,6 +152,48 @@ func TestReplicationCapabilitiesCache_Get(t *testing.T) {
 				t.Errorf("expected %v, but got %v", tt.expected, actual)
 			}
 		})
+	}
+}
+
+func TestReplicationCapabilitiesCacheGetMissingSymmetrix(t *testing.T) {
+	client := mocks.NewMockPmaxClient(gomock.NewController(t))
+	client.EXPECT().GetReplicationCapabilities(gomock.Any()).Return(&types.SymReplicationCapabilities{
+		SymmetrixCapability: []types.SymmetrixCapability{{SymmetrixID: "other-symID"}},
+	}, nil)
+
+	cache := ReplicationCapabilitiesCache{}
+	capability, err := cache.Get(context.Background(), client, "symID")
+	if capability != nil {
+		t.Errorf("expected nil capability, got %v", capability)
+	}
+	if err == nil || err.Error() != "couldn't find sym id: symID in response" {
+		t.Errorf("expected missing symID error, got %v", err)
+	}
+}
+
+func TestReplicationCapabilitiesCacheGetClientError(t *testing.T) {
+	client := mocks.NewMockPmaxClient(gomock.NewController(t))
+	client.EXPECT().GetReplicationCapabilities(gomock.Any()).Return(nil, fmt.Errorf("client error"))
+
+	cache := ReplicationCapabilitiesCache{}
+	capability, err := cache.Get(context.Background(), client, "symID")
+	if capability != nil {
+		t.Errorf("expected nil capability, got %v", capability)
+	}
+	if err == nil || err.Error() != "client error" {
+		t.Errorf("expected client error, got %v", err)
+	}
+}
+
+func TestStorageArraysAddPowerMaxDuplicate(t *testing.T) {
+	arrays := &StorageArrays{StorageArrays: &sync.Map{}}
+	client := mocks.NewMockPmaxClient(gomock.NewController(t))
+
+	if err := arrays.AddPowerMax("symID", client); err != nil {
+		t.Fatalf("unexpected initial add error: %v", err)
+	}
+	if err := arrays.AddPowerMax("symID", client); err == nil || err.Error() != "PowerMax: symID already added to the configuration" {
+		t.Errorf("expected duplicate array error, got %v", err)
 	}
 }
 

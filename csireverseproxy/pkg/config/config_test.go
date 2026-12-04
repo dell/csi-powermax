@@ -1009,7 +1009,7 @@ func TestProxyConfig_GetAuthorizedArraysFromSecret(t *testing.T) {
 				},
 			},
 			expectedError:  nil,
-			expectedArrays: []string{"array1", "array2", "array1", "array2"}, // Returns the arrays via the two different management servers! Is this unexpected?!
+			expectedArrays: []string{"array1", "array2"},
 		},
 	}
 
@@ -1025,6 +1025,32 @@ func TestProxyConfig_GetAuthorizedArraysFromSecret(t *testing.T) {
 			assert.Equal(t, len(tc.expectedArrays), len(authorizedArrays))
 		})
 	}
+}
+
+func TestProxyConfig_GetAuthorizedArraysFromSecretRejectsCallerMismatch(t *testing.T) {
+	t.Setenv(common.EnvReverseProxyUseSecret, "true")
+
+	var config ProxyConfig
+	err := config.ParseConfigFromSecret(ProxySecret{
+		StorageArrayConfig: []StorageArrayConfig{
+			{
+				StorageArrayID:  "array-1",
+				PrimaryEndpoint: "https://management.example.com",
+			},
+		},
+		ManagementServerConfig: []ManagementServerConfig{
+			{
+				Endpoint:                  "https://management.example.com",
+				Username:                  "array-user",
+				Password:                  "array-password",
+				SkipCertificateValidation: true,
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+
+	assert.Empty(t, config.GetAuthorizedArrays("attacker", "wrong-password"))
+	assert.Equal(t, []string{"array-1"}, config.GetAuthorizedArrays("array-user", "array-password"))
 }
 
 func TestManagementServer_DeepCopy(t *testing.T) {

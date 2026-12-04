@@ -1,0 +1,44 @@
+# Copyright © 2026 Dell Inc. or its subsidiaries. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#      http://www.apache.org/licenses/LICENSE-2.0
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+---
+# Sample StorageClass for importing existing PowerMax RDM devices (for example during a
+# Red Hat MTV/forklift migration). A PVC on this class that carries the annotation
+#   import.storage.dell.com/volumeName: "<SYMID>/<device id>"
+# is created as a clone of that existing device instead of an empty volume. The source
+# device is not modified, renamed or unmapped.
+# Change all instances of <SYMID> to the ID of the PowerMax array
+# In case you installed the driver with a custom name, then replace
+# all instances of "csi-powermax.dellemc.com" with the custom provisioner name
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: powermax-import
+parameters:
+  # SYMID, SRP and ServiceLevel are required: they place the clone in a CSI Storage Group
+  SYMID: <SYMID>
+  SRP: <SRP Name>
+  ServiceLevel: <Service Level>
+  # Import must be enabled explicitly. Without it an annotated PVC is rejected
+  importEnabled: "true"
+  # Comma-separated namespaces allowed to import with this class. Use only trusted
+  # migration or administrator namespaces
+  importAllowedNamespaces: <namespace used by the migration, for example openshift-mtv>
+  # Comma-separated Storage Groups whose devices may be cloned, for example the ESXi RDM Storage Groups.
+  # Devices outside these groups are rejected
+  importSourceStorageGroups: <approved source Storage Group>
+provisioner: csi-powermax.dellemc.com
+# Deleting the PVC deletes only the clone; the source device is never touched
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+volumeBindingMode: Immediate

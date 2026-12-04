@@ -37,11 +37,12 @@ import (
 // (see capacity_poller.go) and by immediate cache invalidation on
 // connectivity-class provisioning failures.
 type arrayCapacityEntry struct {
-	utilizationPercent float64
-	lastPollTime       time.Time
-	available          bool
-	inFlight           int32 // accessed via sync/atomic; do not touch directly
-	warnedAtOrAbove    bool  // whether the capacity-threshold warning event has already fired for the current above-threshold streak
+	utilizationPercent  float64
+	lastPollTime        time.Time
+	available           bool
+	inFlight            int32 // accessed via sync/atomic; do not touch directly
+	warnedAtOrAbove     bool  // whether the capacity-threshold warning event has already fired for the current above-threshold streak
+	consecutiveFailures int
 }
 
 // capacityCache tracks per-array capacity/availability state across all
@@ -97,16 +98,26 @@ func (c *capacityCache) recordPollSuccess(arrayID string, utilizationPercent flo
 	e.utilizationPercent = utilizationPercent
 	e.lastPollTime = now
 	e.available = true
+	e.consecutiveFailures = 0
 	c.mu.Unlock()
+	csmlog.Debugf("capacity poll: array %s utilization %.2f%%", arrayID, utilizationPercent)
 }
 
-// recordPollFailure records a failed capacity poll attempt for arrayID. The
-// array is marked unavailable if no successful poll has completed within
-// pollInterval of now (or if there has never been a successful poll).
+// recordPollFailure records a failed capacity poll attempt for arrayID. For
+// arrays with a prior successful poll, 2 consecutive failures after
+// pollInterval has elapsed are required before marking the array unavailable,
+// protecting against transient blips. For never-connected arrays
+// (lastPollTime.IsZero()), a single failed cycle marks it unavailable immediately.
 func (c *capacityCache) recordPollFailure(arrayID string, pollInterval time.Duration, now time.Time) {
 	e := c.getOrCreate(arrayID)
 	c.mu.Lock()
-	if e.lastPollTime.IsZero() || now.Sub(e.lastPollTime) > pollInterval {
+	e.consecutiveFailures++
+	threshold := 2
+	if e.lastPollTime.IsZero() {
+		threshold = 1 // No prior success to protect; detect quickly
+	}
+	if e.consecutiveFailures >= threshold &&
+		(e.lastPollTime.IsZero() || now.Sub(e.lastPollTime) > pollInterval) {
 		e.available = false
 	}
 	c.mu.Unlock()
@@ -118,6 +129,8 @@ func (c *capacityCache) recordPollFailure(arrayID string, pollInterval time.Dura
 func (c *capacityCache) invalidate(arrayID string) {
 	e := c.getOrCreate(arrayID)
 	c.mu.Lock()
+	// consecutiveFailures is intentionally not reset: the array is already
+	// unavailable, and recordPollSuccess resets both on recovery.
 	e.available = false
 	c.mu.Unlock()
 }

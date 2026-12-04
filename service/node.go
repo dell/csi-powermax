@@ -349,7 +349,32 @@ func (s *service) NodeStageVolume(
 			return nil, err
 		}
 	}
+
+	mountCapability := req.GetVolumeCapability().GetMount()
+	validateStagedXFS := func(stagedDevicePath string) error {
+		if stagedDevicePath == "" || mountCapability == nil ||
+			!strings.EqualFold(mountCapability.GetFsType(), "xfs") {
+			return nil
+		}
+		pvName := req.GetVolumeContext()[CSIPersistentVolumeName]
+		return validatePowerMaxExistingXFS(
+			ctx,
+			s.k8sUtils,
+			stagedDevicePath,
+			mountCapability.GetFsType(),
+			pvName,
+			id,
+		)
+	}
+
+	// Validate the local device before connecting a second Metro leg. When
+	// local publishing was skipped, the remote device is validated below.
+	if err := validateStagedXFS(devicePath); err != nil {
+		return nil, err
+	}
+
 	// Connect Remote Device
+	var remoteDevicePath string
 	if remoteSymID != "" {
 		remDeviceWWN := publishContext[PublishContextDeviceWWN]
 		remVolumeLUNAddress := publishContext[RemotePublishContextLUNAddress]
@@ -424,7 +449,7 @@ func (s *service) NodeStageVolume(
 				s.initISCSIConnector(nodeCHRoot)
 				remotePublishContextData.iscsiTargets = remIscsiTargets
 			}
-			remoteDevicePath, err := s.connectDevice(ctx, remotePublishContextData)
+			remoteDevicePath, err = s.connectDevice(ctx, remotePublishContextData)
 			if err != nil {
 				return nil, err
 			}
@@ -432,6 +457,12 @@ func (s *service) NodeStageVolume(
 			f["RemoteLUNAddress"] = remVolumeLUNAddress
 			f["TargetIdentifiers"] = remoteTargetIdentifiers
 			f["RemoteWWN"] = remDeviceWWN
+		}
+	}
+
+	if devicePath == "" {
+		if err := validateStagedXFS(remoteDevicePath); err != nil {
+			return nil, err
 		}
 	}
 

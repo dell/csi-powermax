@@ -25,15 +25,29 @@ import (
 )
 
 // versionCache caches VersionDetails and Symmetrix info per Unisphere client instance.
-// Cache is populated once and lives for the lifetime of the driver process (no TTL).
+// Entries have no TTL; they are removed only by InvalidateVersion when an endpoint
+// transition is detected, and the next lookup re-fetches from the active endpoint.
 // Keys are formed from the client's underlying HTTP client pointer to isolate per-Unisphere
 // connections, ensuring multi-array, multi-Unisphere, and backup-Unisphere safety.
 // sync.Map provides concurrent-safe reads with no starvation or deadlocks.
 type versionCache struct {
-	// versionEntries: key = fmt.Sprintf("%p", httpClient) -> *types.VersionDetails
+	// versionEntries: key = fmt.Sprintf("%p:%s", httpClient, symID) -> *types.VersionDetails
 	versionEntries sync.Map
 	// symmetrixEntries: key = fmt.Sprintf("%p:%s", httpClient, symID) -> *types.Symmetrix
 	symmetrixEntries sync.Map
+	// pendingTransitions: key as above -> pendingTransition, recorded when an
+	// endpoint transition invalidates an entry and consumed by the next fetch.
+	pendingTransitions sync.Map
+	// onRefresh, when set, is called after a fetch that follows a transition
+	// invalidation, with the previous and the newly fetched version.
+	onRefresh func(symID string, transition pendingTransition, newDetails *types.VersionDetails)
+}
+
+// pendingTransition records why and from which version a cache entry was invalidated.
+type pendingTransition struct {
+	old     *types.VersionDetails
+	trigger string
+	epoch   uint64
 }
 
 func newVersionCache() *versionCache {
@@ -63,6 +77,9 @@ func (c *versionCache) getOrFetchVersionDetails(ctx context.Context, symID strin
 	// Store a copy to avoid callers mutating the cached value.
 	cached := *details
 	c.versionEntries.Store(key, &cached)
+	if p, ok := c.pendingTransitions.LoadAndDelete(key); ok && c.onRefresh != nil {
+		c.onRefresh(symID, p.(pendingTransition), &cached)
+	}
 	return details, nil
 }
 
@@ -81,4 +98,37 @@ func (c *versionCache) getOrFetchSymmetrix(ctx context.Context, symID string, pm
 	cached := *sym
 	c.symmetrixEntries.Store(key, &cached)
 	return sym, nil
+}
+
+// InvalidateVersion removes the cached VersionDetails and Symmetrix entries for one
+// array so that the next lookup re-fetches them from the currently active Unisphere
+// endpoint. Entries for other arrays are not affected. Safe for concurrent use.
+func (c *versionCache) InvalidateVersion(symID string, pmaxClient pmax.Pmax) {
+	key := symmetrixKey(pmaxClient, symID)
+	c.versionEntries.Delete(key)
+	c.symmetrixEntries.Delete(key)
+}
+
+// cachedVersion returns the cached VersionDetails for one array without fetching.
+func (c *versionCache) cachedVersion(symID string, pmaxClient pmax.Pmax) (*types.VersionDetails, bool) {
+	v, ok := c.versionEntries.Load(symmetrixKey(pmaxClient, symID))
+	if !ok {
+		return nil, false
+	}
+	return v.(*types.VersionDetails), true
+}
+
+// invalidateForTransition invalidates one array after a detected endpoint
+// transition and remembers the previous version, so the next successful fetch
+// can report whether the backend path changed. If an earlier transition is
+// still pending (its re-fetch has not succeeded yet), the earlier "old" version
+// is kept so the comparison spans the whole outage.
+func (c *versionCache) invalidateForTransition(symID string, pmaxClient pmax.Pmax, trigger string, epoch uint64) {
+	key := symmetrixKey(pmaxClient, symID)
+	old, _ := c.cachedVersion(symID, pmaxClient)
+	if prev, ok := c.pendingTransitions.Load(key); ok && old == nil {
+		old = prev.(pendingTransition).old
+	}
+	c.pendingTransitions.Store(key, pendingTransition{old: old, trigger: trigger, epoch: epoch})
+	c.InvalidateVersion(symID, pmaxClient)
 }
