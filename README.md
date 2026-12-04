@@ -1,3 +1,11 @@
+:lock: **Important Notice**
+
+Starting with **Container Storage Module (CSM) 1.19**, the official GitHub repository is the [container-storage-modules](https://github.com/dell/container-storage-modules). The existing standalone GitHub repositories will be deprecated beginning with **CSM 1.21**.
+
+| Current repo location | Monorepo location |
+|----------------------|-------------------|
+| [csi-powermax](https://github.com/dell/csi-powermax) | `src/csi-powermax` |
+
 # CSI Driver for Dell PowerMax
 
 [![Go Report Card](https://goreportcard.com/badge/github.com/dell/csi-powermax?style=flat-square)](https://goreportcard.com/report/github.com/dell/csi-powermax)
@@ -34,7 +42,13 @@ To build the source, execute `make build`.
 
 To run unit tests, execute `make unit-test`.
 
-To build an image, execute `make docker`.
+To build an image, execute `make images`.
+
+Image metadata is read from the monorepo's
+`.github/configs/release-config.yaml`. `IMAGE_VERSION` is the CSI driver
+version and `IMAGE_RELEASE` is the CSM product release. Both values can be
+overridden explicitly; an optional leading `v` is removed. `yq` is
+required when either value is not supplied on the command line.
 
 You can run an integration test on a Linux system by populating the file `env.sh` with values for your Dell PowerMax systems and then run "`make integration-test`".
 

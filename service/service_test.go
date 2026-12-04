@@ -1,5 +1,5 @@
 /*
-Copyright © 2021-2025 Dell Inc. or its subsidiaries. All Rights Reserved.
+Copyright © 2021-2026 Dell Inc. or its subsidiaries. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -106,7 +106,7 @@ func testOSExecFn(ctx context.Context, _ string, _ ...string) (int, error) {
 
 func TestGoDog(t *testing.T) {
 	fmt.Printf("starting godog...\n")
-	tags := "v1.0.0, v1.1.0, v1.2.0, v1.3.0, v1.4.0, v1.5.0, v1.6.0, v2.2.0, v2.3.0, v2.4.0, v2.5.0, v2.6.0, v2.7.0, v2.8.0, v2.9.0, v2.11.0, v2.12.0, v2.13.0, v2.14.0, v2.15.0, v2.17.0, v2.18.0"
+	tags := "v1.0.0, v1.1.0, v1.2.0, v1.3.0, v1.4.0, v1.5.0, v1.6.0, v2.2.0, v2.3.0, v2.4.0, v2.5.0, v2.6.0, v2.7.0, v2.8.0, v2.9.0, v2.11.0, v2.12.0, v2.13.0, v2.14.0, v2.15.0, v2.17.0, v2.18.0, v2.19.0"
 	runOptions := godog.Options{
 		Format: "pretty",
 		Paths:  []string{"features"},

@@ -215,15 +215,15 @@ func TestPublisherFor_SelectsU4P104PublisherWhenVersionIs104OrHigher(t *testing.
 	vc := &csi.VolumeCapability{
 		AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{FsType: "ext4"}},
 	}
-	publisher := publisherFor(context.Background(), &service{}, nil, nil, "000000000001", "00001", "vol-id", "vol-name", "", "", "req-1", "10.4.0.4", vc)
+	_, publisher := publisherFor(context.Background(), &service{}, nil, nil, "000000000001", "00001", "vol-id", "vol-name", "", "", "req-1", "10.4.0.4", vc)
 	assert.IsType(t, &u4p104VolumePublisher{}, publisher)
 }
 
 func TestPublisherFor_SelectsLegacyPublisherWhenVersionIsLessThan104OrUnknown(t *testing.T) {
-	publisher := publisherFor(context.Background(), &service{}, nil, nil, "000000000001", "00001", "vol-id", "vol-name", "", "", "req-1", "10.4.0.3", nil)
+	_, publisher := publisherFor(context.Background(), &service{}, nil, nil, "000000000001", "00001", "vol-id", "vol-name", "", "", "req-1", "10.4.0.3", nil)
 	assert.IsType(t, &legacyVolumePublisher{}, publisher)
 
-	publisher = publisherFor(context.Background(), &service{}, nil, nil, "000000000001", "00001", "vol-id", "vol-name", "", "", "req-1", "", nil)
+	_, publisher = publisherFor(context.Background(), &service{}, nil, nil, "000000000001", "00001", "vol-id", "vol-name", "", "", "req-1", "", nil)
 	assert.IsType(t, &legacyVolumePublisher{}, publisher)
 }
 
@@ -231,12 +231,12 @@ func TestPublisherFor_SelectsLegacyForNFS(t *testing.T) {
 	nfsCap := &csi.VolumeCapability{
 		AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{FsType: NFS}},
 	}
-	publisher := publisherFor(context.Background(), &service{}, nil, nil, "000000000001", "00001", "vol-id", "vol-name", "", "", "req-1", "10.4.0.4", nfsCap)
+	_, publisher := publisherFor(context.Background(), &service{}, nil, nil, "000000000001", "00001", "vol-id", "vol-name", "", "", "req-1", "10.4.0.4", nfsCap)
 	assert.IsType(t, &legacyVolumePublisher{}, publisher)
 }
 
 func TestPublisherFor_SelectsLegacyForReplication(t *testing.T) {
-	publisher := publisherFor(context.Background(), &service{}, nil, nil, "000000000001", "00001", "vol-id", "vol-name", "000120000002", "011BC", "req-1", "10.4.0.4", nil)
+	_, publisher := publisherFor(context.Background(), &service{}, nil, nil, "000000000001", "00001", "vol-id", "vol-name", "000120000002", "011BC", "req-1", "10.4.0.4", nil)
 	assert.IsType(t, &legacyVolumePublisher{}, publisher)
 }
 
@@ -251,13 +251,13 @@ func TestPublisherFor_SelectsLegacyForStaticFileSystem(t *testing.T) {
 	vc := &csi.VolumeCapability{
 		AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{FsType: ""}},
 	}
-	publisher := publisherFor(context.Background(), &service{}, mockClient, nil, "000120000001", "011AB", "vol-id", "vol-name", "", "", "req-1", "10.4.0.4", vc)
+	_, publisher := publisherFor(context.Background(), &service{}, mockClient, nil, "000120000001", "011AB", "vol-id", "vol-name", "", "", "req-1", "10.4.0.4", vc)
 	assert.IsType(t, &legacyVolumePublisher{}, publisher)
 }
 
 func TestPublisherFor_InjectsDependenciesIntoLegacyPublisher(t *testing.T) {
 	svc := &service{}
-	publisher := publisherFor(context.Background(), svc, nil, nil, "SYM001", "DEV01", "vol-1", "myVol", "RSYM", "RVOL", "req-42", "10.4.0.3", nil)
+	_, publisher := publisherFor(context.Background(), svc, nil, nil, "SYM001", "DEV01", "vol-1", "myVol", "RSYM", "RVOL", "req-42", "10.4.0.3", nil)
 	lp, ok := publisher.(*legacyVolumePublisher)
 	assert.True(t, ok)
 	assert.Equal(t, svc, lp.s)
@@ -279,7 +279,7 @@ func TestPublisherFor_InjectsDependenciesIntoU4P104Publisher(t *testing.T) {
 	vc := &csi.VolumeCapability{
 		AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{FsType: "ext4"}},
 	}
-	publisher := publisherFor(context.Background(), svc, mockClient, mockClient104, "SYM001", "DEV01", "vol-1", "myVol", "", "", "req-42", "10.4.0.4", vc)
+	_, publisher := publisherFor(context.Background(), svc, mockClient, mockClient104, "SYM001", "DEV01", "vol-1", "myVol", "", "", "req-42", "10.4.0.4", vc)
 	up, ok := publisher.(*u4p104VolumePublisher)
 	assert.True(t, ok)
 	assert.Equal(t, svc, up.s)
@@ -326,7 +326,7 @@ func TestPublisherFor_SelectsLegacyForVSphere(t *testing.T) {
 	vc := &csi.VolumeCapability{
 		AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{FsType: "ext4"}},
 	}
-	publisher := publisherFor(context.Background(), svc, nil, nil, "000000000001", "00001", "vol-id", "vol-name", "", "", "req-1", "10.4.0.4", vc)
+	_, publisher := publisherFor(context.Background(), svc, nil, nil, "000000000001", "00001", "vol-id", "vol-name", "", "", "req-1", "10.4.0.4", vc)
 	assert.IsType(t, &legacyVolumePublisher{}, publisher)
 }
 
@@ -336,7 +336,7 @@ func TestPublisherFor_SelectsU4P104WhenVSphereDisabled(t *testing.T) {
 	vc := &csi.VolumeCapability{
 		AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{FsType: "ext4"}},
 	}
-	publisher := publisherFor(context.Background(), svc, nil, nil, "000000000001", "00001", "vol-id", "vol-name", "", "", "req-1", "10.4.0.4", vc)
+	_, publisher := publisherFor(context.Background(), svc, nil, nil, "000000000001", "00001", "vol-id", "vol-name", "", "", "req-1", "10.4.0.4", vc)
 	assert.IsType(t, &u4p104VolumePublisher{}, publisher)
 }
 

@@ -1,3 +1,21 @@
+/*
+ *
+ * Copyright © 2026 Dell Inc. or its subsidiaries. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ */
+
 package service
 
 import (
@@ -186,7 +204,7 @@ func creatorFor(s *service, pmaxClient pmax.Pmax, pmaxClient104 pmax.Pmax, symme
 	return selectedPath, legacy
 }
 
-func publisherFor(ctx context.Context, s *service, pmaxClient pmax.Pmax, pmaxClient104 pmax.Pmax, symID, devID, volID, volumeName, remoteSymID, remoteVolumeID, reqID string, version string, vc *csi.VolumeCapability) volumePublisher {
+func publisherFor(ctx context.Context, s *service, pmaxClient pmax.Pmax, pmaxClient104 pmax.Pmax, symID, devID, volID, volumeName, remoteSymID, remoteVolumeID, reqID string, version string, vc *csi.VolumeCapability) (backendPath, volumePublisher) {
 	isFile := vc != nil && accTypeIsNFS([]*csi.VolumeCapability{vc})
 	profile := publishVolumeSelectionProfile(isFile, remoteSymID)
 	selectedPath := selectBackendPath(profile, version)
@@ -207,7 +225,7 @@ func publisherFor(ctx context.Context, s *service, pmaxClient pmax.Pmax, pmaxCli
 	}
 
 	if selectedPath == backendU4P104 {
-		return &u4p104VolumePublisher{
+		return selectedPath, &u4p104VolumePublisher{
 			s:              s,
 			legacyClient:   pmaxClient,
 			client104:      pmaxClient104,
@@ -220,7 +238,7 @@ func publisherFor(ctx context.Context, s *service, pmaxClient pmax.Pmax, pmaxCli
 			reqID:          reqID,
 		}
 	}
-	return &legacyVolumePublisher{
+	return selectedPath, &legacyVolumePublisher{
 		s:              s,
 		pmaxClient:     pmaxClient,
 		symID:          symID,

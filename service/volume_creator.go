@@ -1,12 +1,32 @@
+/*
+ *
+ * Copyright © 2026 Dell Inc. or its subsidiaries. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ */
+
 package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dell/csmlog"
@@ -51,6 +71,7 @@ type legacyVolumeCreator struct {
 
 const (
 	volumeStorageGroupActionAdd = "Add"
+	statusPartialSuccess        = "partialSuccess"
 	createVolumesResponseSelect = "id,identifier,cap_cyl,storage_groups"
 )
 
@@ -154,6 +175,12 @@ func (c *u4p104VolumeCreator) Create(ctx context.Context, req *csi.CreateVolumeR
 		storageGroupName = dynamicSGName
 	}
 
+	if contentSource != nil {
+		if err := c.guardStalePartialTarget(ctx, volName, volumeIdentifier); err != nil {
+			return nil, err
+		}
+	}
+
 	csmlog.WithContext(ctx).Infof("Attempting 10.4 CreateVolume for volume %s (identifier: %s) on array %s, %d cylinders",
 		volName, volumeIdentifier, c.symmetrixID, requiredCylinders)
 
@@ -179,7 +206,18 @@ func (c *u4p104VolumeCreator) Create(ctx context.Context, req *csi.CreateVolumeR
 
 	gpmaxResp, err := c.pmaxClient104.CreateVolume(ctx, c.symmetrixID, *gpmaxReq, headerMetadata)
 	if err != nil {
+		if contentSource != nil && gpmaxResp != nil {
+			logCreateVolumesResponse(ctx, volName, c.symmetrixID, gpmaxResp)
+		}
 		csmlog.WithContext(ctx).Errorf("10.4 CreateVolume failed for volume %s on array %s: %v", volName, c.symmetrixID, err)
+		if contentSource != nil {
+			if target, ok := partialContentSourceTarget(gpmaxResp); ok {
+				return nil, c.recoverPartialContentSource(ctx, volName, volumeIdentifier, target)
+			}
+		}
+		if isRouteNotFoundError(err) {
+			return nil, newVersionMismatchError(classifyCreateVolumeError(err), err)
+		}
 		return nil, classifyCreateVolumeError(err)
 	}
 
@@ -198,13 +236,34 @@ func (c *u4p104VolumeCreator) Create(ctx context.Context, req *csi.CreateVolumeR
 		}
 		// Fall back to GetVolumesByIdentifier to obtain the device ID and size.
 		csmlog.WithContext(ctx).Infof("10.4 CreateVolume: fully idempotent for volume %s on array %s, performing lookup", volumeIdentifier, c.symmetrixID)
-		return c.handleIdempotentVolume(ctx, volumeIdentifier, storageGroupName, serviceLevel, storagePoolID, requiredCylinders, contentSourceValue, contentSource, accessibility)
+		resp, err := c.handleIdempotentVolume(ctx, volumeIdentifier, storageGroupName, serviceLevel, storagePoolID, requiredCylinders, contentSourceValue, contentSource, accessibility)
+		if err != nil || !c.needsCopyVerification(ctx, result, contentSource) {
+			return resp, err
+		}
+		_, _, existingDevID, _, _, parseErr := c.s.parseCsiID(resp.GetVolume().GetVolumeId())
+		if parseErr != nil {
+			return nil, status.Errorf(codes.Internal, "could not read the device of existing volume %s: %v", volName, parseErr)
+		}
+		if err := c.rejectUnverifiedTarget(ctx, volName, volumeIdentifier, existingDevID); err != nil {
+			return nil, err
+		}
+		return resp, nil
 	}
 
 	devID := result.Volume.ID
 	if devID == "" {
 		csmlog.WithContext(ctx).Errorf("10.4 CreateVolume returned volume object with empty device ID for volume %s on array %s", volName, c.symmetrixID)
 		return nil, status.Error(codes.Internal, "create volume response contains empty device ID")
+	}
+	if err := validateContentSourceResult(result, contentSource); err != nil {
+		logCreateVolumesResponse(ctx, volName, c.symmetrixID, gpmaxResp)
+		return nil, c.rejectIncompleteCopy(ctx, volName, volumeIdentifier, devID, err)
+	}
+	if c.needsCopyVerification(ctx, result, contentSource) {
+		logCreateVolumesResponse(ctx, volName, c.symmetrixID, gpmaxResp)
+		if err := c.rejectUnverifiedTarget(ctx, volName, volumeIdentifier, devID); err != nil {
+			return nil, err
+		}
 	}
 	csmlog.WithContext(ctx).Infof("10.4 CreateVolume succeeded for volume %s on array %s with device ID %s (status: %s)",
 		volName, c.symmetrixID, devID, result.Status)
@@ -244,6 +303,319 @@ func (c *u4p104VolumeCreator) Create(ctx context.Context, req *csi.CreateVolumeR
 		resp.Volume.AccessibleTopology = accessibility.Preferred
 	}
 	return resp, nil
+}
+
+// logCreateVolumesResponse preserves the array response details (summary, messages and
+// steps) needed to diagnose compound clone and snapshot requests.
+func logCreateVolumesResponse(ctx context.Context, volumeName, symmetrixID string, resp *types.CreateVolumesResponse) {
+	if resp == nil {
+		csmlog.WithContext(ctx).Errorf("10.4 CreateVolume returned no response for volume %s on array %s", volumeName, symmetrixID)
+		return
+	}
+	body, err := json.Marshal(resp)
+	if err != nil {
+		body = []byte(fmt.Sprintf("%+v", resp.Summary))
+	}
+	csmlog.WithContext(ctx).Infof("10.4 CreateVolume response for volume %s on array %s: %s", volumeName, symmetrixID, body)
+}
+
+// partialTarget describes a clone or snapshot target that Unisphere created for this
+// request but whose data copy did not complete.
+type partialTarget struct {
+	deviceID string
+	reason   string
+}
+
+// partialContentSourceTarget inspects a failed CreateVolumes response. It reports a
+// target only when the array states that it created the volume (a successful "Create"
+// step) and that the request ended as a partial success, which is how Unisphere reports
+// a failed snapshot copy (HTTP 206, status partialSuccess).
+func partialContentSourceTarget(resp *types.CreateVolumesResponse) (partialTarget, bool) {
+	if resp == nil {
+		return partialTarget{}, false
+	}
+	for _, item := range resp.Results.Result {
+		if item.Volume == nil || item.Volume.ID == "" || item.Status != statusPartialSuccess {
+			continue
+		}
+		created := false
+		var reasons []string
+		for _, step := range item.Steps {
+			switch {
+			case isSuccessfulExecutionValue(step.Status) && strings.HasPrefix(strings.ToLower(step.Description), "create"):
+				created = true
+			case !isSuccessfulExecutionValue(step.Status):
+				reasons = append(reasons, step.Description)
+			}
+		}
+		if item.Messages != nil {
+			for _, m := range item.Messages.Message {
+				reasons = append(reasons, m.Message)
+			}
+		}
+		if created {
+			return partialTarget{deviceID: item.Volume.ID, reason: strings.Join(reasons, "; ")}, true
+		}
+	}
+	return partialTarget{}, false
+}
+
+// partialTargetCleaner is implemented by the service and removes a volume that was
+// created by a request that did not complete.
+type partialTargetCleaner interface {
+	deleteVolume(ctx context.Context, reqID, symID, volName, devID, id string, pmaxClient pmax.Pmax) error
+}
+
+var partialTargetCleanupAttempts = 3
+
+var partialTargetCleanupDelay = time.Second
+
+// stalePartialTargets remembers unpopulated targets that could not be removed, keyed by
+// array and volume identifier. The array answers a retry of the same identifier with
+// success for the existing device, so CreateVolume must not reach it while an entry is
+// outstanding. The registry is held in memory; it protects retries handled by this
+// controller process.
+type stalePartialTargets struct {
+	mu      sync.Mutex
+	devices map[string]string
+}
+
+func (r *stalePartialTargets) add(key, deviceID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.devices == nil {
+		r.devices = map[string]string{}
+	}
+	r.devices[key] = deviceID
+}
+
+func (r *stalePartialTargets) get(key string) (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	deviceID, ok := r.devices[key]
+	return deviceID, ok
+}
+
+func (r *stalePartialTargets) remove(key string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.devices, key)
+}
+
+var pendingPartialTargets = &stalePartialTargets{}
+
+func (c *u4p104VolumeCreator) partialTargetKey(volumeIdentifier string) string {
+	return c.symmetrixID + "/" + volumeIdentifier
+}
+
+// removePartialTarget deletes an unpopulated target, retrying transient failures.
+func (c *u4p104VolumeCreator) removePartialTarget(ctx context.Context, volumeIdentifier, deviceID string) error {
+	cleaner, ok := c.s.(partialTargetCleaner)
+	if !ok {
+		return errors.New("cleanup is not supported")
+	}
+	var err error
+	for attempt := 1; attempt <= partialTargetCleanupAttempts; attempt++ {
+		if err = cleaner.deleteVolume(ctx, c.reqID, c.symmetrixID, volumeIdentifier, deviceID, volumeIdentifier, c.pmaxClient); err == nil {
+			return nil
+		}
+		csmlog.WithContext(ctx).Warnf("Attempt %d to remove unpopulated device %s on array %s failed: %v", attempt, deviceID, c.symmetrixID, err)
+		if status.Code(err) == codes.FailedPrecondition {
+			return err
+		}
+		if attempt < partialTargetCleanupAttempts {
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("removal of device %s interrupted: %w (last error: %v)", deviceID, ctx.Err(), err)
+			case <-time.After(partialTargetCleanupDelay):
+			}
+		}
+	}
+	return err
+}
+
+// recoverPartialContentSource removes the empty target left behind by a failed snapshot or
+// clone copy so that the CO's retry of CreateVolume creates and populates a new volume
+// instead of being handed the existing, unpopulated one. The returned error is always
+// non-nil and retryable so the CO calls CreateVolume again with the same name. When the
+// target cannot be removed it is recorded so that the retry cannot be answered with it.
+func (c *u4p104VolumeCreator) recoverPartialContentSource(ctx context.Context, volName, volumeIdentifier string, target partialTarget) error {
+	csmlog.WithContext(ctx).Errorf("10.4 CreateVolume for %s on array %s created device %s but the content copy failed (%s); removing the unpopulated target",
+		volName, c.symmetrixID, target.deviceID, target.reason)
+
+	if err := c.removePartialTarget(ctx, volumeIdentifier, target.deviceID); err != nil {
+		code := codes.Internal
+		if _, supported := c.s.(partialTargetCleaner); supported {
+			pendingPartialTargets.add(c.partialTargetKey(volumeIdentifier), target.deviceID)
+			code = codes.Unavailable
+		}
+		return status.Errorf(code, "content copy failed for volume %s (%s) and the unpopulated device %s could not be removed: %v", volName, target.reason, target.deviceID, err)
+	}
+	csmlog.WithContext(ctx).Infof("Removed unpopulated device %s on array %s for volume %s", target.deviceID, c.symmetrixID, volName)
+	return status.Errorf(codes.Unavailable, "content copy failed for volume %s (%s); the unpopulated device %s was removed, retry the request", volName, target.reason, target.deviceID)
+}
+
+// guardStalePartialTarget runs before a snapshot or clone request is sent to the array. If an
+// earlier attempt left an unpopulated target that could not be removed, it removes it now;
+// until that succeeds the request is refused rather than risk returning the blank device.
+func (c *u4p104VolumeCreator) guardStalePartialTarget(ctx context.Context, volName, volumeIdentifier string) error {
+	key := c.partialTargetKey(volumeIdentifier)
+	deviceID, ok := pendingPartialTargets.get(key)
+	if !ok {
+		return nil
+	}
+	if err := c.removePartialTarget(ctx, volumeIdentifier, deviceID); err != nil {
+		return status.Errorf(codes.Unavailable, "unpopulated device %s left by an earlier failed copy for volume %s is still awaiting removal: %v", deviceID, volName, err)
+	}
+	pendingPartialTargets.remove(key)
+	csmlog.WithContext(ctx).Infof("Removed stale unpopulated device %s on array %s for volume %s", deviceID, c.symmetrixID, volName)
+	return nil
+}
+
+// copyStepVerifiedAPIVersion is the first Unisphere REST API version on which a missing copy step
+// is enforced. Responses carrying a successful "Copy Data from snapshot" step whenever the data was
+// copied, and none for a repeat of the request, were observed on V10.5.0.1 (API 105: 97 of 97
+// healthy clones had it, the 3 blank ones did not) and on V10.4.0.11 (API 104). API 104 is not
+// enforced yet because the mock Unisphere used by the BDD scenarios does not return steps; lower
+// this to 104 once that mock does.
+const copyStepVerifiedAPIVersion = 105
+
+// hasSuccessfulCopyStep reports whether the response states that snapshot data was copied.
+func hasSuccessfulCopyStep(result types.CreateVolumeResponseItem) bool {
+	for _, step := range result.Steps {
+		if isContentCopyStep(step) && isSuccessfulExecutionValue(step.Status) {
+			return true
+		}
+	}
+	return false
+}
+
+// createdWithAllStepsSuccessful reports whether the response proves that this request created
+// the device (a successful "Create" step) and that every step of the compound request
+// succeeded. A repeat of a request whose copy failed is answered without any steps, so such a
+// response cannot be the blank-target case even when the copy step is worded differently.
+func createdWithAllStepsSuccessful(result types.CreateVolumeResponseItem) bool {
+	created := false
+	for _, step := range result.Steps {
+		if !isSuccessfulExecutionValue(step.Status) {
+			return false
+		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(step.Description)), "create") {
+			created = true
+		}
+	}
+	return created
+}
+
+func deviceIDOf(result types.CreateVolumeResponseItem) string {
+	if result.Volume == nil {
+		return ""
+	}
+	return result.Volume.ID
+}
+
+// needsCopyVerification reports whether a successful response must be rejected because it does
+// not confirm that the snapshot data was copied. A retry of a request whose copy failed is
+// answered by the array with a success that carries no steps, so a missing copy step is the
+// only evidence that the target is blank. Clone-from-volume responses have not been observed,
+// so they are only logged.
+func (c *u4p104VolumeCreator) needsCopyVerification(ctx context.Context, result types.CreateVolumeResponseItem, contentSource *csi.VolumeContentSource) bool {
+	if contentSource == nil || hasSuccessfulCopyStep(result) {
+		return false
+	}
+	if createdWithAllStepsSuccessful(result) {
+		csmlog.WithContext(ctx).Warnf("10.4 CreateVolume on array %s created device %s and reported every step successful, but no step was recognised as the content copy; accepting it",
+			c.symmetrixID, deviceIDOf(result))
+		return false
+	}
+	if contentSource.GetSnapshot() == nil {
+		csmlog.WithContext(ctx).Warnf("10.4 CreateVolume for a volume source on array %s returned no successful copy step; not enforced", c.symmetrixID)
+		return false
+	}
+	if c.apiVersion < copyStepVerifiedAPIVersion {
+		csmlog.WithContext(ctx).Warnf("10.4 CreateVolume for a snapshot source on array %s returned no successful copy step; not enforced for REST API version %d", c.symmetrixID, c.apiVersion)
+		return false
+	}
+	return true
+}
+
+// rejectUnverifiedTarget handles a snapshot target whose data copy cannot be confirmed. It
+// removes the target so the CO's retry creates and copies it again, and returns a retryable
+// error. A target that is already in use was handed to a workload by an earlier successful
+// CreateVolume, so it is accepted (nil is returned) to keep CreateVolume idempotent.
+func (c *u4p104VolumeCreator) rejectUnverifiedTarget(ctx context.Context, volName, volumeIdentifier, deviceID string) error {
+	csmlog.WithContext(ctx).Errorf("10.4 CreateVolume for %s on array %s returned device %s without a successful snapshot copy step; removing the unverified target",
+		volName, c.symmetrixID, deviceID)
+	err := c.removePartialTarget(ctx, volumeIdentifier, deviceID)
+	switch {
+	case err == nil:
+		return status.Errorf(codes.Unavailable, "the snapshot copy for volume %s could not be confirmed; device %s was removed, retry the request", volName, deviceID)
+	case status.Code(err) == codes.FailedPrecondition:
+		csmlog.WithContext(ctx).Warnf("Device %s on array %s is in use, accepting existing volume %s", deviceID, c.symmetrixID, volName)
+		return nil
+	}
+	code := codes.Internal
+	if _, supported := c.s.(partialTargetCleaner); supported {
+		pendingPartialTargets.add(c.partialTargetKey(volumeIdentifier), deviceID)
+		code = codes.Unavailable
+	}
+	return status.Errorf(code, "the snapshot copy for volume %s could not be confirmed and device %s could not be removed: %v", volName, deviceID, err)
+}
+
+// rejectIncompleteCopy handles a response that reports a copy step that did not complete.
+// The device exists and holds the identifier, so the array would answer the CO's retry with
+// a step-less success for it. The target is therefore removed (or recorded when it cannot
+// be) before the original retryable error is returned. When the service cannot remove
+// volumes, or the device is in use, copyErr is returned unchanged.
+func (c *u4p104VolumeCreator) rejectIncompleteCopy(ctx context.Context, volName, volumeIdentifier, deviceID string, copyErr error) error {
+	if _, supported := c.s.(partialTargetCleaner); !supported {
+		return copyErr
+	}
+	csmlog.WithContext(ctx).Errorf("10.4 CreateVolume for %s on array %s returned device %s with an incomplete copy (%v); removing the target",
+		volName, c.symmetrixID, deviceID, copyErr)
+	err := c.removePartialTarget(ctx, volumeIdentifier, deviceID)
+	switch {
+	case err == nil:
+		return status.Errorf(codes.Unavailable, "%s; the unpopulated device %s was removed, retry the request", status.Convert(copyErr).Message(), deviceID)
+	case status.Code(err) == codes.FailedPrecondition:
+		csmlog.WithContext(ctx).Warnf("Device %s on array %s is in use and was not removed", deviceID, c.symmetrixID)
+		return copyErr
+	}
+	pendingPartialTargets.add(c.partialTargetKey(volumeIdentifier), deviceID)
+	return status.Errorf(codes.Unavailable, "%s and the unpopulated device %s could not be removed: %v", status.Convert(copyErr).Message(), deviceID, err)
+}
+
+// validateContentSourceResult prevents a CSI success response when Unisphere
+// reports an incomplete copy/link step for a clone or snapshot restore.
+func validateContentSourceResult(result types.CreateVolumeResponseItem, contentSource *csi.VolumeContentSource) error {
+	if contentSource == nil {
+		return nil
+	}
+
+	for _, step := range result.Steps {
+		if !isContentCopyStep(step) {
+			continue
+		}
+		if !isSuccessfulExecutionValue(step.Status) && !isSuccessfulExecutionValue(step.Result) {
+			return status.Errorf(codes.Unavailable,
+				"content copy is incomplete: step %q has status %q and result %q",
+				step.Description, step.Status, step.Result)
+		}
+	}
+	return nil
+}
+
+func isContentCopyStep(step types.ResponseStep) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(step.Description)), "copy")
+}
+
+func isSuccessfulExecutionValue(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "success", "successful", "succeeded", "complete", "completed", "done", "ok":
+		return true
+	default:
+		return false
+	}
 }
 
 // classifyCreateVolumeError inspects the error returned by the 10.4 CreateVolume

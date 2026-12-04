@@ -258,7 +258,11 @@ func (p *u4p104VolumePublisher) Publish(ctx context.Context, req *csi.Controller
 	publishResp, err := p.client104.PublishMaskingViews(ctx, symID, publishParam)
 	if err != nil {
 		csmlog.WithContext(ctx).Errorf("10.4 PublishMaskingViews failed for volume %s on array %s: %v", devID, symID, err)
-		return nil, status.Errorf(codes.Internal, "10.4 PublishMaskingViews failed: %s", err.Error())
+		grpcErr := status.Errorf(codes.Internal, "10.4 PublishMaskingViews failed: %s", err.Error())
+		if publishResp == nil && isRouteNotFoundError(err) {
+			return nil, newVersionMismatchError(grpcErr, err)
+		}
+		return nil, grpcErr
 	}
 
 	if publishResp != nil && publishResp.Summary.Failed > 0 {

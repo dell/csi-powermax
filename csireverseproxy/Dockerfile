@@ -15,7 +15,6 @@
 ############################
 ARG GOIMAGE
 ARG BASEIMAGE
-ARG VERSION="2.17.0"
 
 FROM $GOIMAGE as builder
 
@@ -50,12 +49,13 @@ RUN CGO_ENABLED=0 go build -mod=vendor
 ############################
 FROM $BASEIMAGE as final
 ARG VERSION
+ARG RELEASE
 LABEL vendor="Dell Technologies" \
     maintainer="Dell Technologies" \
     name="csipowermax-reverseproxy" \
     summary="CSI PowerMax Reverse Proxy" \
     description="CSI PowerMax Reverse Proxy which helps manage connections with Unisphere for PowerMax" \
-    release="1.18.0" \
+    release=$RELEASE \
     version=$VERSION \
     license="Apache-2.0"
 COPY licenses /licenses

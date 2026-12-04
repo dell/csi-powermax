@@ -12,7 +12,6 @@
 #
 ARG GOIMAGE
 ARG BASEIMAGE
-ARG VERSION="2.18.0"
 
 # Stage to build the driver
 FROM $GOIMAGE as builder
@@ -26,6 +25,7 @@ RUN CGO_ENABLED=0 \
 # Stage to build the driver image
 FROM $BASEIMAGE AS final
 ARG VERSION
+ARG RELEASE
 COPY --from=builder /go/src/csi-powermax /csi-powermax
 COPY csi-powermax.sh /csi-powermax.sh
 ENTRYPOINT ["/csi-powermax.sh"]
@@ -35,7 +35,7 @@ LABEL vendor="Dell Technologies" \
     name="csi-powermax" \
     summary="CSI Driver for Dell EMC PowerMax" \
     description="CSI Driver for provisioning persistent storage from Dell EMC PowerMax" \
-    release="1.18.0" \
+    release=$RELEASE \
     version=$VERSION \
     license="Apache-2.0"
 COPY ./licenses /licenses

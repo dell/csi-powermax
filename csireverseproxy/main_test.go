@@ -1801,3 +1801,55 @@ func TestStartServerFuncFailure(t *testing.T) {
 		t.Errorf("expecting server to not start, but it was started")
 	}
 }
+
+// TestMainLeaderElectionUsesEnvNamespace is a regression test for the defect where
+// main() called k8sInitFunc with common.DefaultNameSpace / common.DefaultCertDirName
+// (hardcoded) instead of the env-var-configured values.  Because k8sutils.Init retains
+// the first singleton, the wrong namespace was locked in before run() could use the
+// correct one, so Secrets/informers pointed at the wrong namespace.
+func TestMainLeaderElectionUsesEnvNamespace(t *testing.T) {
+	const customNS = "my-powermax-ns"
+	const customCertDir = "my-certs"
+
+	origK8sInit := k8sInitFunc
+	origRunWithLE := runWithLeaderElectionFunc
+	defer func() {
+		k8sInitFunc = origK8sInit
+		runWithLeaderElectionFunc = origRunWithLE
+	}()
+
+	t.Setenv(common.EnvIsLeaderElectionEnabled, "true")
+	t.Setenv(common.EnvWatchNameSpace, customNS)
+	t.Setenv(common.EnvCertDirName, customCertDir)
+	t.Setenv(common.EnvInClusterConfig, "false")
+
+	var gotNamespace, gotCertDir string
+	k8sInitFunc = func(ns string, certDir string, _ bool, _ time.Duration, _ *k8sutils.KubernetesClient) (*k8sutils.K8sUtils, error) {
+		gotNamespace = ns
+		gotCertDir = certDir
+		return &k8sutils.K8sUtils{
+			KubernetesClient: k8sutils.KubernetesClient{
+				Clientset: fake.NewSimpleClientset(),
+			},
+		}, nil
+	}
+
+	// Prevent actual leader election from running.
+	done := make(chan struct{})
+	runWithLeaderElectionFunc = func(_ *k8sutils.KubernetesClient) error {
+		close(done)
+		return nil
+	}
+
+	go main()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for main() to reach leader election")
+	}
+
+	assert.Equal(t, customNS, gotNamespace,
+		"main() must pass the env-configured namespace to k8sInitFunc, not the hardcoded default")
+	assert.Equal(t, customCertDir, gotCertDir,
+		"main() must pass the env-configured certDir to k8sInitFunc, not the hardcoded default")
+}

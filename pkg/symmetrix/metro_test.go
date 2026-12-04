@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -514,6 +515,12 @@ func TestResolveRDFGroupNo_ResolvedFromLocalList(t *testing.T) {
 	if result != "14" {
 		t.Errorf("expected '14', got %q", result)
 	}
+
+	// Verify cached lookup hits memory cache without making API calls
+	cachedResult := resolveRDFGroupNo(context.Background(), localClient, nil, "local-sym", "remote-sym", "")
+	if cachedResult != "14" {
+		t.Errorf("expected '14' from cache, got %q", cachedResult)
+	}
 }
 
 func TestResolveRDFGroupNo_LocalListError_FallsBackToRemote(t *testing.T) {
@@ -798,5 +805,164 @@ func TestSetMetroWinner_ClearWinner(t *testing.T) {
 	SetMetroWinner("A", "B", "") // clear
 	if m.witnessWinner != "" {
 		t.Errorf("expected empty witnessWinner after clear, got %q", m.witnessWinner)
+	}
+}
+
+func TestInstallMetroHealthWatchers(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockClient := mocks.NewMockPmaxClient(ctrl)
+	httpClient := &http.Client{}
+	mockClient.EXPECT().GetHTTPClient().Return(httpClient).AnyTimes()
+
+	InstallMetroHealthWatchers([]string{"000197900046"}, mockClient)
+	InstallMetroHealthWatchers([]string{"000197900046"}, mockClient)
+
+	if tr, ok := httpClient.Transport.(*transport); ok && tr != nil {
+		if entry, loaded := httpHealthHandlers.Load(httpClient); loaded {
+			called := false
+			entry.(*sync.Map).Store("test-sym", func(_ int32) {
+				called = true
+			})
+			tr.healthHandler(1)
+			if !called {
+				t.Error("expected registered health handler to be invoked")
+			}
+		}
+	}
+}
+
+func TestMetroClient_setErrorWatcher(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockClient := mocks.NewMockPmaxClient(ctrl)
+	httpClient := &http.Client{}
+	mockClient.EXPECT().GetHTTPClient().Return(httpClient).AnyTimes()
+
+	m := &metroClient{
+		primaryArray:   "array1",
+		secondaryArray: "array2",
+		activeArray:    "array1",
+	}
+
+	m.setErrorWatcher(mockClient)
+
+	httpHealthHandlers.Store(httpClient, &sync.Map{})
+	m.setErrorWatcher(mockClient)
+}
+
+func TestMetroClient_getPowerMaxClient(t *testing.T) {
+	m := &metroClient{
+		primaryArray:   "nonexistent-1",
+		secondaryArray: "nonexistent-2",
+		activeArray:    "nonexistent-1",
+	}
+	client, err := m.getPowerMaxClient()
+	if err == nil {
+		t.Fatalf("expected error for nonexistent array, got client: %v", client)
+	}
+}
+
+func TestCheckMetroState_NoMetroRDFGroup(t *testing.T) {
+	ResetRDFGroupCache()
+	state, err := CheckMetroState(context.Background(), nil, nil, "local-sym", "remote-sym", "")
+	if !errors.Is(err, ErrNoMetroRDFGroup) {
+		t.Fatalf("expected ErrNoMetroRDFGroup, got state: %v, err: %v", state, err)
+	}
+}
+
+func TestCheckMetroState_RemoteRDFGroupDefaultsToLocal(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	localClient := mocks.NewMockPmaxClient(ctrl)
+	remoteClient := mocks.NewMockPmaxClient(ctrl)
+
+	localClient.EXPECT().GetRDFGroupByID(gomock.Any(), "local-sym", "10").Return(&types.RDFGroup{
+		DevicePolarity: "local-sym",
+	}, nil)
+	remoteClient.EXPECT().GetRDFGroupByID(gomock.Any(), "remote-sym", "10").Return(&types.RDFGroup{
+		DevicePolarity: "local-sym",
+	}, nil)
+
+	state, err := CheckMetroStateWithRDFGroupsAndTimeout(context.Background(), localClient, remoteClient, "local-sym", "remote-sym", "10", "", 0)
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if state.WinnerSymID != "local-sym" {
+		t.Errorf("expected local-sym, got %s", state.WinnerSymID)
+	}
+}
+
+func TestCheckMetroState_NilRemoteClient(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	localClient := mocks.NewMockPmaxClient(ctrl)
+	localClient.EXPECT().GetRDFGroupByID(gomock.Any(), "local-sym", "10").Return(&types.RDFGroup{
+		DevicePolarity: "local-sym",
+	}, nil)
+
+	state, err := CheckMetroState(context.Background(), localClient, nil, "local-sym", "remote-sym", "10")
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if state.WinnerSymID != "local-sym" {
+		t.Errorf("expected local-sym when remote client is nil, got %s", state.WinnerSymID)
+	}
+}
+
+func TestCheckMetroState_PolarityR1Preference(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	// Test local is R1 (preferred side)
+	localClient := mocks.NewMockPmaxClient(ctrl)
+	remoteClient := mocks.NewMockPmaxClient(ctrl)
+	localClient.EXPECT().GetRDFGroupByID(gomock.Any(), "local-sym", "10").Return(&types.RDFGroup{
+		DevicePolarity: "local-sym",
+	}, nil)
+	remoteClient.EXPECT().GetRDFGroupByID(gomock.Any(), "remote-sym", "10").Return(&types.RDFGroup{
+		DevicePolarity: "remote-sym-other",
+	}, nil)
+
+	state, err := CheckMetroState(context.Background(), localClient, remoteClient, "local-sym", "remote-sym", "10")
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if state.WinnerSymID != "local-sym" {
+		t.Errorf("expected local-sym when local is R1, got %s", state.WinnerSymID)
+	}
+
+	// Test remote is R1 (preferred side)
+	localClient2 := mocks.NewMockPmaxClient(ctrl)
+	remoteClient2 := mocks.NewMockPmaxClient(ctrl)
+	localClient2.EXPECT().GetRDFGroupByID(gomock.Any(), "local-sym", "10").Return(&types.RDFGroup{
+		DevicePolarity: "local-sym-other",
+	}, nil)
+	remoteClient2.EXPECT().GetRDFGroupByID(gomock.Any(), "remote-sym", "10").Return(&types.RDFGroup{
+		DevicePolarity: "remote-sym",
+	}, nil)
+
+	state2, err := CheckMetroState(context.Background(), localClient2, remoteClient2, "local-sym", "remote-sym", "10")
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if state2.WinnerSymID != "remote-sym" {
+		t.Errorf("expected remote-sym when remote is R1, got %s", state2.WinnerSymID)
+	}
+}
+
+func TestRDFGroupCache_ExpiredEntry(t *testing.T) {
+	c := &rdfGroupCache{
+		entries: make(map[string]rdfGroupCacheEntry),
+		ttl:     time.Millisecond,
+	}
+	c.put("local", "remote", "10", "resolved")
+	time.Sleep(10 * time.Millisecond)
+	if val, ok := c.get("local", "remote", "10"); ok || val != "" {
+		t.Errorf("expected cache miss for expired entry, got %q, %v", val, ok)
 	}
 }

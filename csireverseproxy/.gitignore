@@ -3,5 +3,5 @@ revproxy.exe
 certs/*
 !certs/.gitkeep
 c.out
-csireverseproxy
+/csireverseproxy
 test-config/tmp/

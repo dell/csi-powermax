@@ -574,7 +574,9 @@ func run(_ context.Context) error {
 func main() {
 	if isLEEnabled := getEnv(common.EnvIsLeaderElectionEnabled, "false"); isLEEnabled == "true" {
 		isInCluster := getEnv(common.EnvInClusterConfig, "false")
-		kubeClient, err := k8sInitFunc(common.DefaultNameSpace, common.DefaultCertDirName, isInCluster == "true", time.Second*30, &k8sutils.KubernetesClient{})
+		namespace := getEnv(common.EnvWatchNameSpace, common.DefaultNameSpace)
+		certDir := getEnv(common.EnvCertDirName, common.DefaultCertDirName)
+		kubeClient, err := k8sInitFunc(namespace, certDir, isInCluster == "true", time.Second*30, &k8sutils.KubernetesClient{})
 		if err != nil {
 			csmlog.Errorf("failed to create kube client: [%s]", err.Error())
 			return

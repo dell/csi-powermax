@@ -31,6 +31,9 @@ parameters:
   # Else defaultFsType value mentioned in values.yaml
   # will be used as default value
   csi.storage.k8s.io/fstype: xfs
+  # Optional XFS format version: "v4" or "v5".
+  # Omit this parameter to use the default XFS V5 behavior.
+  # xfsFormatVersion: "v5"
   # Name of SRP on the PowerMax array that should be used for provisioning
   # If not provided, the value specified in the secret will be used
   # Optional: false

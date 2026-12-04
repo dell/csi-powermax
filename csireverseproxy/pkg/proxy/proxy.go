@@ -1,5 +1,5 @@
 /*
- Copyright © 2021 - 2024 Dell Inc. or its subsidiaries. All Rights Reserved.
+ Copyright © 2021-2026 Dell Inc. or its subsidiaries. All Rights Reserved.
 
  Licensed under the Apache License, Version 2.0 (the "License");
  you may not use this file except in compliance with the License.
@@ -91,6 +91,7 @@ func newHTTPClient(mgmtServer config.ManagementServer) *http.Client {
 
 func newReverseProxy(mgmtServer config.ManagementServer) common.Proxy {
 	revProxy := httputil.NewSingleHostReverseProxy(&mgmtServer.Endpoint)
+	revProxy.ModifyResponse = endpointIDModifyResponse(mgmtServer.Endpoint)
 	tlsConfig := newTLSConfig(mgmtServer)
 	revProxy.Transport = &http.Transport{
 		TLSClientConfig:     tlsConfig,
@@ -558,8 +559,11 @@ func (revProxy *Proxy) symIDMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		vars := mux.Vars(r)
 		if symid := r.Header.Get("symid"); symid != "" {
-			vars[clientSymID] = symid
-			mux.SetURLVars(r, vars)
+			// A header must not override the array selected by the URL path.
+			if pathSymID, ok := vars["symid"]; !ok || pathSymID == symid {
+				vars[clientSymID] = symid
+				mux.SetURLVars(r, vars)
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -625,12 +629,7 @@ func (revProxy *Proxy) modifyRequest(res http.ResponseWriter, req *http.Request,
 }
 
 func (revProxy *Proxy) getSymID(req *http.Request) (string, bool) {
-	vars := mux.Vars(req)
-	if symID, ok := vars[clientSymID]; ok {
-		return symID, ok
-	}
-	symID, ok := vars["symid"]
-	return symID, ok
+	return symIDFromRequest(req)
 }
 
 // ServeReverseProxy - serves a reverse proxy request

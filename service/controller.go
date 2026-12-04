@@ -99,6 +99,7 @@ const (
 	PGSuffix                           = "PG"
 	notFound                           = "not found"      // error message from s.GetVolumeByID when volume not found
 	cannotBeFound                      = "Could not find" // error message from pmax when volume not found
+	fileSystemUnsupported              = "File operations supported only on EEM"
 	errorNotFound                      = "cannot be found"
 	failedToValidateVolumeNameAndID    = "Failed to validate combination of Volume Name and Volume ID"
 	IscsiTransportProtocol             = "ISCSI"
@@ -451,6 +452,9 @@ func (s *service) CreateVolume(
 	var symmIDFoundInAZ bool
 	params := req.GetParameters()
 	params = mergeStringMaps(params, req.GetSecrets())
+	if err := validatePowerMaxXFSFormatVersion(params[KeyXFSFormatVersion]); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	symmetrixID := params[SymmetrixIDParam]
 	if symmetrixID == "" {
 		csmlog.WithContext(ctx).Debug("SYMID not provided in parameters, will check accessibility requirements")
@@ -471,6 +475,13 @@ func (s *service) CreateVolume(
 		return nil, status.Errorf(codes.FailedPrecondition, "targeted array %s is unavailable: %s", symmetrixID, reason)
 	}
 
+	imp, err := importRequestFor(ctx, s.kubeClient(), params)
+	if err != nil {
+		csmlog.WithContext(ctx).Error(err.Error())
+		eventType, reason := importEventFor(err)
+		s.emitImportEvent(params[CSIPersistentVolumeClaimName], params[CSIPVCNamespace], eventType, reason, status.Convert(err).Message())
+		return nil, err
+	}
 	// Gather the candidate arrays for potential failover (only used when
 	// symmIDFoundInAZ is true, i.e., topology-based selection). For
 	// SYMID-targeted selection, candidates remains nil and no failover
@@ -498,7 +509,8 @@ func (s *service) CreateVolume(
 			s.capCache.incInFlight(symmetrixID)
 		}
 
-		resp, err := s.doCreateVolume(ctx, req, symmetrixID, reqID, params, symmIDFoundInAZ)
+		resp, err := s.doCreateVolume(ctx, req, symmetrixID, reqID, params, symmIDFoundInAZ, imp)
+		s.emitImportResult(imp, params, symmetrixID, err)
 
 		// Decrement in-flight counter after provisioning attempt
 		if s.capCache != nil {
@@ -540,6 +552,7 @@ func (s *service) doCreateVolume(
 	symmetrixID, reqID string,
 	params map[string]string,
 	symmIDFoundInAZ bool,
+	imp *importRequest,
 ) (*csi.CreateVolumeResponse, error) {
 	pmaxClient, err := s.GetPowerMaxClient(symmetrixID)
 	if err != nil {
@@ -566,17 +579,27 @@ func (s *service) doCreateVolume(
 		}
 	}
 
-	selectedPath, creator := creatorFor(s, pmaxClient, s.adminClient104, symmetrixID, reqID, params, symmIDFoundInAZ, version, apiVersion, req.GetVolumeCapabilities(), req.GetVolumeContentSource())
-	if selectedPath == backendU4P104 {
-		csmlog.WithContext(ctx).Infof("Attempting 10.4 CreateVolume path for array %s", symmetrixID)
-		resp, err := creator.Create(ctx, req)
-		if err != nil {
-			csmlog.WithContext(ctx).Errorf("10.4 CreateVolume failed for array %s: %v", symmetrixID, err)
+	if imp != nil {
+		if req, err = s.importAsClone(ctx, req, *imp, params, pmaxClient); err != nil {
 			return nil, err
 		}
-		return resp, nil
 	}
-	return creator.Create(ctx, req)
+
+	resp, err := s.createVolumeOnSelectedPath(ctx, req, pmaxClient, symmetrixID, reqID, params, symmIDFoundInAZ, version, apiVersion)
+	if err != nil {
+		if imp != nil {
+			return nil, importCloneError{err}
+		}
+		return nil, err
+	}
+	if resp != nil && resp.GetVolume() != nil {
+		volume := resp.GetVolume()
+		if params[KeyXFSFormatVersion] != "" && volume.VolumeContext == nil {
+			volume.VolumeContext = make(map[string]string)
+		}
+		addPowerMaxXFSVersionToContext(volume.GetVolumeContext(), params)
+	}
+	return resp, nil
 }
 
 func (s *service) createMetroVolume(ctx context.Context, req *csi.CreateVolumeRequest, reqID, storagePoolID, symID, storageGroupName, serviceLevel, thick, remoteSymID, localRDFGrpNo, remoteRDFGrpNo, remoteServiceLevel, remoteSRPID, namespace, applicationPrefix, bias, hostLimitName, hostMBsec, hostIOsec, hostDynDist string) (*csi.CreateVolumeResponse, error) {
@@ -1643,10 +1666,24 @@ func (s *service) parseCsiID(csiID string) (
 		arrayID = arrays[0]
 		remoteSymID = arrays[1]
 		vols := strings.Split(devID, ":")
+		// A metro volume ID must have both a local and a remote device
+		// separated by ':'. If the array component is colon-separated but
+		// the device component is not (or is otherwise malformed), reject
+		// the ID here rather than panicking on the vols[1] index access below.
+		if len(vols) != 2 {
+			err = fmt.Errorf("The CSI ID %s is not formed correctly", csiID)
+			return volName, arrayID, devID, remoteSymID, remoteVolID, err
+		}
 		devID = vols[0]
 		remoteVolID = vols[1]
 	}
 	return volName, arrayID, devID, remoteSymID, remoteVolID, err
+}
+
+func isExpectedFileSystemLookupError(err error) bool {
+	return types.IsNotFoundError(err) ||
+		strings.Contains(err.Error(), cannotBeFound) ||
+		strings.Contains(err.Error(), fileSystemUnsupported)
 }
 
 func (s *service) DeleteVolume(
@@ -1701,6 +1738,19 @@ func (s *service) DeleteVolume(
 	// Check if devID is a non-fileSystem
 	_, err = pmaxClient.GetVolumeByID(ctx, symID, devID)
 	if err != nil {
+		if strings.Contains(err.Error(), cannotBeFound) {
+			// A filesystem volume is not returned by GetVolumeByID, so check for it
+			// before treating the missing volume as an idempotent block-volume delete.
+			if _, fileSystemErr := pmaxClient.GetFileSystemByID(ctx, symID, devID); fileSystemErr == nil {
+				if err := s.deleteFileSystem(ctx, reqID, symID, volName, devID, id, pmaxClient); err != nil {
+					return nil, err
+				}
+			} else if !isExpectedFileSystemLookupError(fileSystemErr) {
+				return nil, status.Errorf(codes.Internal, "Could not retrieve fileSystem: (%s)", fileSystemErr.Error())
+			}
+			csmlog.WithContext(ctx).Info(fmt.Sprintf("DeleteVolume: Could not find volume: %s/%s so assume it's already deleted", symID, devID))
+			return &csi.DeleteVolumeResponse{}, nil
+		}
 		csmlog.WithContext(ctx).Debugf("Error:(%s) fetching volume with ID %s", err.Error(), devID)
 		csmlog.WithContext(ctx).Debugf("checking for fileSystem...")
 		err := s.deleteFileSystem(ctx, reqID, symID, volName, devID, id, pmaxClient)
@@ -1975,8 +2025,7 @@ func (s *service) ControllerPublishVolume(
 	}
 	unisphereVersion := versionDetails.Version
 
-	publisher := publisherFor(ctx, s, pmaxClient, s.adminClient104, symID, devID, volID, volumeName, remoteSymID, remoteVolumeID, reqID, unisphereVersion, req.GetVolumeCapability())
-	return publisher.Publish(ctx, req)
+	return s.publishOnSelectedPath(ctx, req, pmaxClient, symID, devID, volID, volumeName, remoteSymID, remoteVolumeID, reqID, unisphereVersion)
 }
 
 func (s *service) publishVolume(ctx context.Context, publishContext map[string]string, tgtStorageGroupID, hostID, clientSymID, symID, tgtMaskingViewID, deviceID, reqID, volumeName string, accessMode *csi.VolumeCapability_AccessMode, pmaxClient pmax.Pmax, isLocal bool) (*csi.ControllerPublishVolumeResponse, error) {
@@ -4903,6 +4952,7 @@ func (s *service) getVersionCache() *versionCache {
 		if s.versionCache == nil {
 			s.versionCache = newVersionCache()
 		}
+		s.versionCache.onRefresh = s.handleVersionRefresh
 	})
 	return s.versionCache
 }

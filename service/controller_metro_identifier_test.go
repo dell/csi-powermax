@@ -113,7 +113,7 @@ func TestSyncRemoteVolumeIdentifierWithRetry_StopsWhenContextIsCanceled(t *testi
 	assert.ErrorIs(t, err, context.Canceled)
 }
 
-func TestSyncRemoteVolumeIdentifierValue_SkipsExactMatch(t *testing.T) {
+func TestSyncRemoteVolumeIdentifierValue_SkipsMatchingIdentifier(t *testing.T) {
 	svc, pmaxClient, cleanup := newCSIAddonsTestService(t)
 	defer cleanup()
 
@@ -125,32 +125,6 @@ func TestSyncRemoteVolumeIdentifierValue_SkipsExactMatch(t *testing.T) {
 		&types.Volume{
 			VolumeID:         validRemoteDeviceID,
 			VolumeIdentifier: "csi-ABC-volume",
-		},
-		pmaxClient,
-	)
-
-	assert.NoError(t, err)
-}
-
-func TestSyncRemoteVolumeIdentifierValue_RenamesTenantPrefixedIdentifier(t *testing.T) {
-	svc, pmaxClient, cleanup := newCSIAddonsTestService(t)
-	defer cleanup()
-
-	pmaxClient.EXPECT().
-		RenameVolume(gomock.Any(), symIDRemote, validRemoteDeviceID, "csi-ABC-volume").
-		Return(&types.Volume{
-			VolumeID:         validRemoteDeviceID,
-			VolumeIdentifier: "csi-ABC-volume",
-		}, nil)
-
-	err := svc.syncRemoteVolumeIdentifierValue(
-		context.Background(),
-		symIDRemote,
-		validRemoteDeviceID,
-		"csi-ABC-volume",
-		&types.Volume{
-			VolumeID:         validRemoteDeviceID,
-			VolumeIdentifier: "tenant-csi-ABC-volume",
 		},
 		pmaxClient,
 	)

@@ -5708,9 +5708,11 @@ func FeatureContext(s *godog.ScenarioContext) {
 		// to avoid leaking goroutines (2 per Stop/restart cycle).  It is
 		// cleaned up automatically when the test process exits.
 		dbusNewConnectionFunc = f.dbusNewOriginal
+		f.resetVersionTransition()
 		return ctx, nil
 	})
 
+	registerVersionTransitionSteps(s, f)
 	s.Step(`^a PowerMax service$`, f.aPowerMaxService)
 	s.Step(`^a PostELMSR Array$`, f.aPostELMSRArray)
 	s.Step(`^a 104 array$`, f.aU4P104Array)

@@ -82,7 +82,10 @@ func (s *service) initNVMeTCPConnector(chroot string) {
 	if s.nvmeTCPConnector == nil {
 		setupGobrick(s)
 		s.nvmeTCPConnector = gobrick.NewNVMeConnector(
-			gobrick.NVMeConnectorParams{Chroot: chroot},
+			gobrick.NVMeConnectorParams{
+				Chroot:      chroot,
+				NVMeCLIPath: getNVMeCLIPath(context.Background()),
+			},
 		)
 	}
 }

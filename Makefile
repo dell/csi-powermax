@@ -14,7 +14,7 @@ include images.mk
 
 all: build
 
-.PHONY: all build clean unit-test bdd-test integration-test gosec go-code-tester mocks dev-images help
+.PHONY: all build clean unit-test bdd-test integration-test gosec mocks dev-images help
 
 # This will be overridden during image build.
 IMAGE_VERSION ?= 0.0.0
@@ -40,9 +40,8 @@ build-binary:
 	GOOS=linux CGO_ENABLED=0 go build -mod=vendor -ldflags $(LDFLAGS)
 
 # Run unit tests
-unit-test: go-code-tester
-	GITHUB_OUTPUT=/dev/null \
-	./go-code-tester 85 "." "" "true" "" "" "./core|./k8smock|./test/integration|./pkg/symmetrix/mocks|./pkg/config/mocks"
+unit-test:
+	@bash -c 'eval "$$(cd ../.. && tools/get-project-ci-params.sh csi-powermax)"; GITHUB_OUTPUT=/dev/null ../../.github/actions/go-code-tester/entrypoint.sh "$$CODE_COVERAGE_TARGET" "." "$$SKIP_LIST" "true" "$$SKIP_TEST" "$$RUN_TEST" "$$EXCLUDE_DIRECTORIES"'
 
 # Run BDD tests. Need to be root to run as tests require some system access, need to fix
 bdd-test:
@@ -60,12 +59,6 @@ else
 	$(shell gosec -quiet -log gosec.log -out=gosecresults.csv -fmt=csv ./...)
 endif
 	@echo "Logs are stored at gosec.log, Outputfile at gosecresults.csv"
-
-go-code-tester:
-	git clone --depth 1 git@github.com:dell/actions.git temp-repo
-	cp temp-repo/go-code-tester/entrypoint.sh ./go-code-tester
-	chmod +x go-code-tester
-	rm -rf temp-repo
 
 mocks:
 	go generate ./...

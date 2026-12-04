@@ -26,6 +26,7 @@ import (
 	"github.com/dell/csmlog"
 	csictx "github.com/dell/gocsi/context"
 	pmax "github.com/dell/gopowermax/v2"
+	types "github.com/dell/gopowermax/v2/types/v100"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -99,6 +100,10 @@ func runCapacityPollCycle(ctx context.Context, arrayIDs []string, cache *capacit
 	for _, arrayID := range arrayIDs {
 		utilizationPercent, err := fetch(ctx, arrayID)
 		if err != nil {
+			csmlog.Debugf("capacity poll: retrying array %s after transient error: %v", arrayID, err)
+			utilizationPercent, err = fetch(ctx, arrayID)
+		}
+		if err != nil {
 			csmlog.Warnf("capacity poll failed for array %s: %v", arrayID, err)
 			cache.recordPollFailure(arrayID, pollInterval, now)
 			continue
@@ -166,9 +171,51 @@ func (s *service) fetchArrayCapacityUtilization(ctx context.Context, arrayID str
 	return aggregateArrayCapacityUtilization(ctx, pmaxClient, arrayID)
 }
 
-// aggregateArrayCapacityUtilization sums usable-total/usable-used free
-// physical capacity (types.SrpCap) across every SRP on arrayID and returns
-// the overall utilization percentage. Extracted from
+// poolCapacityTB returns the total and used capacity (in TB) of pool and
+// whether usable data was found:
+//   - srp_capacity (V3 arrays: VMAX3, VMAX All Flash, PowerMax 2000/8000) is
+//     the overall SRP total, so when present it is used on its own:
+//     usable_total_tb and usable_used_tb.
+//   - Otherwise (V4 arrays: PowerMax 2500/8500, which never return
+//     srp_capacity) capacity is reported per emulation. The provisioned
+//     sections of fba_srp_capacity and ckd_srp_capacity are summed, since each
+//     holds only its own share and there is no combined total: effective_capacity_tb
+//     is the total and provisioned_tb is the used capacity.
+//
+// Unisphere trims V4 responses to requests whose Application-Type contains
+// "CSI Driver", leaving only the provisioned section, so effective capacity is
+// not read.
+func poolCapacityTB(pool *types.StoragePool) (totalTB, usedTB float64, ok bool) {
+	if pool == nil {
+		return 0, 0, false
+	}
+	if pool.SrpCap != nil && pool.SrpCap.UsableTotInTB > 0 {
+		return pool.SrpCap.UsableTotInTB, pool.SrpCap.UsableUsedInTB, true
+	}
+	var emulations []*types.Provisioned
+	if pool.FbaCap != nil {
+		if pool.FbaCap.Provisioned != nil {
+			emulations = append(emulations, pool.FbaCap.Provisioned)
+		}
+	}
+	if pool.CkdCap != nil {
+		if pool.CkdCap.Provisioned != nil {
+			emulations = append(emulations, pool.CkdCap.Provisioned)
+		}
+	}
+	for _, p := range emulations {
+		if p != nil && p.UsableTotInTB > 0 {
+			totalTB += p.UsableTotInTB
+			usedTB += p.ProvisionedTB
+			ok = true
+		}
+	}
+	return totalTB, usedTB, ok
+}
+
+// aggregateArrayCapacityUtilization sums total/used capacity across every SRP
+// on arrayID (see poolCapacityTB) and returns the overall utilization
+// percentage. Extracted from
 // fetchArrayCapacityUtilization so it can be unit tested against a mock
 // pmax.Pmax client without needing the package-level symmetrix client
 // registry that GetPowerMaxClient relies on.
@@ -186,14 +233,12 @@ func aggregateArrayCapacityUtilization(ctx context.Context, pmaxClient pmax.Pmax
 			csmlog.Warnf("capacity poll: failed to get storage pool %s on array %s: %v", poolID, arrayID, poolErr)
 			continue
 		}
-		if pool == nil || pool.SrpCap == nil {
+		poolTotalTB, poolUsedTB, ok := poolCapacityTB(pool)
+		if !ok {
 			continue
 		}
-		if pool.SrpCap.UsableTotInTB <= 0 {
-			continue
-		}
-		totalTB += pool.SrpCap.UsableTotInTB
-		usedTB += pool.SrpCap.UsableUsedInTB
+		totalTB += poolTotalTB
+		usedTB += poolUsedTB
 		usablePools++
 	}
 

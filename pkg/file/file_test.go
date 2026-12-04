@@ -315,6 +315,16 @@ func TestCreateFileSystem(t *testing.T) {
 				tt.size,
 				pmaxClient,
 			)
+			if gotResp != nil && tt.wantResp != nil && gotResp.Volume != nil && tt.wantResp.Volume != nil {
+				if gotResp.Volume.VolumeContext != nil && tt.wantResp.Volume.VolumeContext != nil {
+					if gotTime, ok := gotResp.Volume.VolumeContext["CreationTime"]; ok {
+						if gotTime == "" {
+							t.Errorf("CreationTime is empty")
+						}
+						gotResp.Volume.VolumeContext["CreationTime"] = tt.wantResp.Volume.VolumeContext["CreationTime"]
+					}
+				}
+			}
 			if !reflect.DeepEqual(gotResp, tt.wantResp) {
 				t.Errorf("CreateFileSystem() gotResp = %v, want %v", gotResp, tt.wantResp)
 			}
