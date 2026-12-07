@@ -2096,7 +2096,7 @@ func TestSetupArrayForNVMeTCP(t *testing.T) {
 func TestGetNVMeTCPTargetsFromPortGroupsUsesSubsystemNQN(t *testing.T) {
 	origGetIPInterfaces := getIPInterfaces
 	getIPInterfaces = func(_ context.Context, _ string, _ []string, _ pmax.Pmax) (map[string]int32, error) {
-		return map[string]int32{"10.247.18.23": 4420}, nil
+		return map[string]int32{"192.0.2.23": 4420}, nil
 	}
 	defer func() { getIPInterfaces = origGetIPInterfaces }()
 
@@ -2106,11 +2106,11 @@ func TestGetNVMeTCPTargetsFromPortGroupsUsesSubsystemNQN(t *testing.T) {
 		discoverTargets: func(_ string) ([]gonvme.NVMeTarget, error) {
 			return []gonvme.NVMeTarget{
 				{
-					Portal:    "10.247.18.23",
+					Portal:    "192.0.2.23",
 					TargetNqn: "nqn.1988-11.com.dell:PowerMax_2500:00:000120001965",
 				},
 				{
-					Portal:    "10.247.18.24",
+					Portal:    "192.0.2.24",
 					TargetNqn: "nqn.1988-11.com.dell:PowerMax_2500:00:000120001965",
 				},
 			}, nil
@@ -2121,7 +2121,7 @@ func TestGetNVMeTCPTargetsFromPortGroupsUsesSubsystemNQN(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, []gonvme.NVMeTarget{
 		{
-			Portal:    "10.247.18.23",
+			Portal:    "192.0.2.23",
 			TargetNqn: "nqn.1988-11.com.dell:PowerMax_2500:00:000120001965",
 		},
 	}, got)
@@ -2131,8 +2131,8 @@ func TestGetNVMeTCPTargetsFromPortGroupsContinuesAfterPortalFailure(t *testing.T
 	origGetIPInterfaces := getIPInterfaces
 	getIPInterfaces = func(_ context.Context, _ string, _ []string, _ pmax.Pmax) (map[string]int32, error) {
 		return map[string]int32{
-			"10.247.18.23": 4420,
-			"10.247.18.24": 4420,
+			"192.0.2.23": 4420,
+			"192.0.2.24": 4420,
 		}, nil
 	}
 	defer func() { getIPInterfaces = origGetIPInterfaces }()
@@ -2141,7 +2141,7 @@ func TestGetNVMeTCPTargetsFromPortGroupsContinuesAfterPortalFailure(t *testing.T
 	pmaxClient := mocks.NewMockPmaxClient(ctrl)
 	nvmeClient := &nvmeClientMock{
 		discoverTargets: func(address string) ([]gonvme.NVMeTarget, error) {
-			if address == "10.247.18.23" {
+			if address == "192.0.2.23" {
 				return nil, errors.New("portal unavailable")
 			}
 			return []gonvme.NVMeTarget{{
@@ -2154,7 +2154,7 @@ func TestGetNVMeTCPTargetsFromPortGroupsContinuesAfterPortalFailure(t *testing.T
 	got, err := (&service{nvmetcpClient: nvmeClient}).getNVMeTCPTargetsFromPortGroupsImpl(context.Background(), "array1", []string{"pg1"}, pmaxClient)
 	assert.NoError(t, err)
 	assert.Equal(t, []gonvme.NVMeTarget{{
-		Portal:    "10.247.18.24",
+		Portal:    "192.0.2.24",
 		TargetNqn: "nqn.1988-11.com.dell:PowerMax_2500:00:000120001965",
 	}}, got)
 }
@@ -2163,8 +2163,8 @@ func TestGetNVMeTCPTargetsFromPortGroupsErrorsWhenNoTargetsDiscovered(t *testing
 	origGetIPInterfaces := getIPInterfaces
 	getIPInterfaces = func(_ context.Context, _ string, _ []string, _ pmax.Pmax) (map[string]int32, error) {
 		return map[string]int32{
-			"10.247.18.23": 4420,
-			"10.247.18.24": 4420,
+			"192.0.2.23": 4420,
+			"192.0.2.24": 4420,
 		}, nil
 	}
 	defer func() { getIPInterfaces = origGetIPInterfaces }()
